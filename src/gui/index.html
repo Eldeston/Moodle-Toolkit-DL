@@ -413,10 +413,10 @@
         <!-- Step 1: Connect & Probe -->
         <section class="card">
           <h2><span><span class="step-num">1</span>Moodle Site</span></h2>
-          <label for="moodle-url">Site URL</label>
+          <label for="moodle-url">Site URL <span class="tip" tabindex="0" data-tip="Base address of your Moodle site (e.g. https://moodle.example.edu). Probe checks version &amp; Mobile API once and caches the result locally.">?</span></label>
           <div class="row">
-            <input id="moodle-url" class="grow" type="url" placeholder="https://moodle.example.edu" />
-            <button id="probe-btn">Probe</button>
+            <input id="moodle-url" class="grow" type="url" placeholder="https://moodle.example.edu" title="Your Moodle site's base https:// URL" />
+            <button id="probe-btn" title="Checks Moodle version, login type, and Web Services/Mobile API status once (cached in .moodle-archiver-site-cache.json)">Probe</button>
           </div>
           <label for="out-dir">Output Directory <span class="tip" tabindex="0" data-tip="Local folder where course directories, _Index.md files, _audit.json maps, and .moodle-archiver-manifest.json are saved. Keep it git-ignored.">?</span></label>
           <input id="out-dir" type="text" placeholder="C:\...\courses" title="Target folder for archived courses (default: ./courses)" />
@@ -428,7 +428,7 @@
         <section class="card">
           <h2>
             <span><span class="step-num">2</span>Sign In (In-Memory Session)</span>
-            <button id="logout-btn" class="hidden ghost">Sign Out</button>
+            <button id="logout-btn" class="hidden ghost" title="Clears the in-memory session cookie, courses, and scan results">Sign Out</button>
           </h2>
           <div class="tabs">
             <button class="tab active" data-tab="password" title="Logs in via /login/index.php and keeps the session cookie in memory only">Username / Password</button>
@@ -438,19 +438,19 @@
 
           <div id="tab-password">
             <label for="login-user">Username</label>
-            <input id="login-user" type="text" autocomplete="username" placeholder="Your Moodle username" />
+            <input id="login-user" type="text" autocomplete="username" placeholder="Your Moodle username" title="Your Moodle login username (never saved to disk)" />
             <label for="login-pass">Password (never saved to disk)</label>
-            <input id="login-pass" type="password" autocomplete="current-password" placeholder="••••••••" />
+            <input id="login-pass" type="password" autocomplete="current-password" placeholder="••••••••" title="Used once for the HTTPS login POST and discarded immediately after capturing the session cookie" />
             <div class="row" style="margin-top:12px;">
-              <button id="login-btn" class="primary">Sign In</button>
+              <button id="login-btn" class="primary" title="Sign in via Moodle's standard login form and load your enrolled courses">Sign In</button>
             </div>
           </div>
 
           <div id="tab-cookies" class="hidden">
-            <label for="cookies-text">Paste Netscape Cookies.txt or <code>MoodleSession=...</code></label>
-            <textarea id="cookies-text" placeholder="MoodleSession=abc123..."></textarea>
+            <label for="cookies-text">Paste Netscape Cookies.txt or <code>MoodleSession=...</code> <span class="tip" tabindex="0" data-tip="Useful when your school uses SSO/MFA. Export Cookies.txt from your browser or paste the MoodleSession cookie value. Kept in memory only.">?</span></label>
+            <textarea id="cookies-text" placeholder="MoodleSession=abc123..." title="Paste Netscape Cookies.txt content or a raw MoodleSession=... Cookie header"></textarea>
             <div class="row" style="margin-top:12px;">
-              <button id="cookies-btn" class="primary">Verify Cookies</button>
+              <button id="cookies-btn" class="primary" title="Verify the pasted session cookies against Moodle and load your enrolled courses">Verify Cookies</button>
             </div>
           </div>
           <div id="auth-msg" class="msg"></div>
@@ -462,9 +462,9 @@
         <h2>
           <span><span class="step-num">3</span>Courses</span>
           <span class="row">
-            <button id="load-courses-btn" disabled>Refresh Courses</button>
-            <button id="select-all-btn" disabled>Select All</button>
-            <button id="clear-all-btn" disabled>Clear</button>
+            <button id="load-courses-btn" disabled title="Re-fetch your enrolled courses list from Moodle">Refresh Courses</button>
+            <button id="select-all-btn" disabled title="Select every course in the list">Select All</button>
+            <button id="clear-all-btn" disabled title="Deselect all courses">Clear</button>
           </span>
         </h2>
         <div id="courses-empty" style="font-size:0.83rem;color:var(--muted);">Sign in above to load your enrolled courses.</div>
@@ -475,7 +475,7 @@
       <section class="card">
         <h2>
           <span><span class="step-num">4</span>Download &amp; Layered Naming Settings</span>
-          <button id="reset-naming-btn" class="ghost">Reset Defaults</button>
+          <button id="reset-naming-btn" class="ghost" title="Reset all naming rules and content filters back to their defaults">Reset Defaults</button>
         </h2>
 
         <div class="grid-2">
@@ -495,15 +495,15 @@
 
             <div class="row" style="margin-top:6px;">
               <div class="grow">
-                <label for="index-pad">Index Padding</label>
-                <select id="index-pad">
+                <label for="index-pad">Index Padding <span class="tip" tabindex="0" data-tip="Zero-padding width for section, subsection, and file order prefixes so folders sort properly (2 digits: 01, 02; 3 digits: 001, 002).">?</span></label>
+                <select id="index-pad" title="Number of digits used when padding folder/file order prefixes">
                   <option value="2">2 digits (01, 02)</option>
                   <option value="3">3 digits (001, 002)</option>
                 </select>
               </div>
               <div class="grow">
-                <label for="separator">Separator</label>
-                <select id="separator">
+                <label for="separator">Separator <span class="tip" tabindex="0" data-tip="Text inserted between layered filename parts (e.g. course prefix and file title).">?</span></label>
+                <select id="separator" title="Separator between course prefix and filename">
                   <option value=" - ">Space dash (" - ")</option>
                   <option value="_">Underscore ("_")</option>
                   <option value=" ">Space (" ")</option>
@@ -513,16 +513,16 @@
 
             <div class="row">
               <div class="grow">
-                <label for="course-label-mode">Course Label</label>
-                <select id="course-label-mode">
+                <label for="course-label-mode">Course Label <span class="tip" tabindex="0" data-tip="Chooses which label is used for the course prefix and {course} template token.">?</span></label>
+                <select id="course-label-mode" title="Source for course prefix or {course} template token">
                   <option value="fullname">Full course name</option>
                   <option value="shortname">Short name (e.g. AI101)</option>
                   <option value="custom">Custom label…</option>
                 </select>
               </div>
               <div class="grow hidden" id="custom-course-wrap">
-                <label for="custom-course-label">Custom Label</label>
-                <input id="custom-course-label" type="text" placeholder="e.g. CS-2026" />
+                <label for="custom-course-label">Custom Label <span class="tip" tabindex="0" data-tip="Fixed prefix used when Course Label is set to Custom. Clear or update it when switching courses.">?</span></label>
+                <input id="custom-course-label" type="text" placeholder="e.g. CS-2026" title="Custom label for course prefix or {course} token" />
               </div>
             </div>
 
@@ -546,23 +546,23 @@
         <h2>
           <span><span class="step-num">5</span>Dry-Run Preview &amp; Sync</span>
           <span class="row">
-            <select id="link-format" style="width:auto;padding:6px 10px;">
+            <select id="link-format" style="width:auto;padding:6px 10px;" title=".url = Windows Internet Shortcut (best on Windows). .html = small redirect webpage (works on Windows, macOS, Linux &amp; mobile). Both allow http/https links only.">
               <option value="url">Links as .url</option>
               <option value="html">Links as .html</option>
             </select>
-            <input id="concurrency" type="number" min="1" max="24" value="5" title="Parallel downloads (keep 3–5 polite)" style="width:68px;padding:6px 8px;" />
-            <label class="check-label" style="margin:0;">
+            <input id="concurrency" type="number" min="1" max="24" value="5" title="Parallel file downloads (1–24). Keep at 3–5 to stay polite and avoid rate limits." style="width:68px;padding:6px 8px;" />
+            <label class="check-label" style="margin:0;" title="Also save standalone .html copies alongside .md exports for pages, books, and forums (keeps rich editor styling/tables/embeds).">
               <input id="html-snapshots" type="checkbox" /> HTML snapshots
             </label>
-            <label class="check-label" style="margin:0;" title="Skip activity page requests (2 requests per course)">
+            <label class="check-label" style="margin:0;" title="Skip expanding individual activity pages during dry-run (only ~2 requests per course).">
               <input id="fast-dry-run" type="checkbox" /> Fast dry-run
             </label>
-            <label class="check-label" style="margin:0;" title="Re-download even if recorded in manifest/_audit.json">
+            <label class="check-label" style="margin:0;" title="Re-download items even if already recorded in .moodle-archiver-manifest.json or _audit.json.">
               <input id="force-sync" type="checkbox" /> Force
             </label>
-            <button id="dry-run-btn" disabled>Run Dry-Run</button>
-            <button id="sync-btn" class="primary" disabled>Start Sync</button>
-            <button id="cancel-btn" class="danger hidden">Cancel</button>
+            <button id="dry-run-btn" disabled title="Scan selected courses and preview every item without downloading files or modifying _audit.json">Run Dry-Run</button>
+            <button id="sync-btn" class="primary" disabled title="Download all checked items into Output Directory and update _audit.json and _Index.md files">Start Sync</button>
+            <button id="cancel-btn" class="danger hidden" title="Abort the active sync safely (partial .part files are cleaned up)">Cancel</button>
           </span>
         </h2>
 
@@ -579,9 +579,9 @@
         <div id="progress-label" style="font-size:0.8rem;color:var(--muted);margin-bottom:10px;">Ready.</div>
 
         <div id="preview-controls" class="row hidden" style="margin-bottom:8px;">
-          <input id="preview-search" class="grow" type="text" placeholder="Filter preview by title, type, or path…" />
-          <button id="sel-visible-btn" class="ghost">Check Visible</button>
-          <button id="unsel-visible-btn" class="ghost">Uncheck Visible</button>
+          <input id="preview-search" class="grow" type="text" placeholder="Filter preview by title, type, or path…" title="Filter the preview table by keyword (does not delete or uncheck hidden items)" />
+          <button id="sel-visible-btn" class="ghost" title="Check all rows currently matching the filter">Check Visible</button>
+          <button id="unsel-visible-btn" class="ghost" title="Uncheck all rows currently matching the filter">Uncheck Visible</button>
         </div>
 
           <div id="preview-wrap" class="table-wrap hidden">
@@ -645,21 +645,21 @@
       <div class="console-head">
         <div class="console-title"><span class="dot" id="sse-dot"></span>Console</div>
         <div class="row">
-          <button id="copy-logs-btn" class="ghost">Copy</button>
-          <button id="clear-logs-btn" class="ghost">Clear</button>
+          <button id="copy-logs-btn" class="ghost" title="Copy all console events to your clipboard">Copy</button>
+          <button id="clear-logs-btn" class="ghost" title="Clear the console event log">Clear</button>
         </div>
       </div>
       <div class="console-filters">
-        <button class="chip active" data-filter="all">ALL</button>
-        <button class="chip" data-filter="info">INFO</button>
-        <button class="chip" data-filter="ok">OK</button>
-        <button class="chip" data-filter="warn">WARN</button>
-        <button class="chip" data-filter="error">ERR</button>
+        <button class="chip active" data-filter="all" title="Show all events">ALL</button>
+        <button class="chip" data-filter="info" title="Show informational events">INFO</button>
+        <button class="chip" data-filter="ok" title="Show successful actions">OK</button>
+        <button class="chip" data-filter="warn" title="Show warnings (notices, rate limits, broken links)">WARN</button>
+        <button class="chip" data-filter="error" title="Show errors and failed downloads">ERR</button>
       </div>
       <div id="console-body" class="console-body"></div>
       <div class="console-foot">
         <span id="console-count">0 events</span>
-        <label style="display:flex;align-items:center;gap:5px;margin:0;cursor:pointer;">
+        <label style="display:flex;align-items:center;gap:5px;margin:0;cursor:pointer;" title="Automatically scroll to the newest console event">
           <input id="auto-scroll" type="checkbox" checked style="width:auto;" /> Auto-scroll
         </label>
       </div>
