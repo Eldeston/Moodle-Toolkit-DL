@@ -50,6 +50,20 @@ Standalone **Node.js / TypeScript** Moodle course archiver (CLI + local web GUI)
 
 ---
 
+## Connection Modes & Probe Flags
+
+When you run `probe` or sign in, the tool reports these flags from Moodle's public config:
+
+| Flag / Mode | What It Means |
+| --- | --- |
+| **Web services: Disabled** | Admins turned off Moodle's external REST API (`/webservice/rest/server.php`). Token-based apps/scripts cannot log in — **this tool still works** using your regular browser session. |
+| **Mobile API: Disabled** | Official Moodle mobile app access is turned off (`enablemobilewebservice: 0`). You won't be able to use the Moodle phone app or Mobile-API-only tools. |
+| **`ajax-session` (default)** | Signs in with a normal session cookie and calls Moodle's internal course AJAX endpoint (`core_courseformat_get_state`). Works on Moodle 4.x/4.5+ even when Web Services & Mobile API are disabled. |
+| **`dom-fallback`** | Automatically scrapes rendered course HTML if the internal AJAX call fails or isn't supported (e.g. older Moodle 3.9–3.11 themes). |
+| **`mobile-api`** | Official REST token mode (adapter in `src/mobile.ts`), available only when admins enable **both** Web Services and Mobile API. |
+
+---
+
 ## Content Support Matrix
 
 | Moodle Item | Exported As | Notes |

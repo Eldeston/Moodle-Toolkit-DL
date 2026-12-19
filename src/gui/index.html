@@ -621,6 +621,14 @@
             </ul>
           </div>
           <div class="guide-col">
+            <h3>Modes &amp; Probe Flags</h3>
+            <ul>
+              <li><strong>Web services disabled:</strong> External REST API is off (token apps can't connect); our browser-session mode still works.</li>
+              <li><strong>Mobile API disabled:</strong> Official Moodle app access is off — tool uses <code>ajax-session</code> instead.</li>
+              <li><strong><code>ajax-session</code> / <code>dom-fallback</code> / <code>mobile-api</code>:</strong> Cookie + internal AJAX (default), HTML fallback if AJAX fails, or REST token API when enabled.</li>
+            </ul>
+          </div>
+          <div class="guide-col">
             <h3>Tips &amp; Privacy</h3>
             <ul>
               <li>Use <strong>Fast dry-run</strong> for a gentle 2-request-per-course check before a full scan.</li>
@@ -948,16 +956,25 @@
       const box = $('probe-box');
       box.classList.remove('hidden');
       box.innerHTML = '';
-      for (const [k, v] of [
-        ['Site name', probe.siteName],
-        ['Moodle version', probe.moodleVersion || 'Unknown'],
-        ['Mobile API', probe.enableMobileWebService ? 'Enabled' : 'Disabled'],
-        ['Web services', probe.enableWebServices ? 'Enabled' : 'Disabled'],
-        ['Recommended mode', probe.recommendedMode],
+      for (const [k, v, tip] of [
+        ['Site name', probe.siteName, ''],
+        ['Moodle version', probe.moodleVersion || 'Unknown', 'Detected from public /UPGRADING.md when available.'],
+        ['Mobile API', probe.enableMobileWebService ? 'Enabled' : 'Disabled', probe.enableMobileWebService ? 'Official Moodle mobile app access is enabled.' : 'Official Moodle app access is turned off by admins — browser-session mode still works.'],
+        ['Web services', probe.enableWebServices ? 'Enabled' : 'Disabled', probe.enableWebServices ? 'External REST API (/webservice/rest/server.php) is enabled.' : 'External REST API is turned off by admins, so token-based tools cannot connect. Our tool uses your normal browser session instead.'],
+        ['Recommended mode', probe.recommendedMode, probe.recommendedMode === 'mobile-api' ? 'Both Web Services & Mobile API are enabled (REST token or AJAX-session can be used).' : 'Uses session cookie + internal AJAX (core_courseformat_get_state), with DOM HTML fallback.'],
       ]) {
         const div = document.createElement('div');
         div.className = 'meta-row';
-        const a = document.createElement('span'); a.textContent = k;
+        const a = document.createElement('span');
+        a.textContent = k;
+        if (tip) {
+          const badge = document.createElement('span');
+          badge.className = 'tip';
+          badge.tabIndex = 0;
+          badge.setAttribute('data-tip', tip);
+          badge.textContent = '?';
+          a.appendChild(badge);
+        }
         const b = document.createElement('strong'); b.textContent = v;
         div.append(a, b);
         box.appendChild(div);
