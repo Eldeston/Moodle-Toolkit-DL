@@ -398,7 +398,7 @@
       <p>Local-only dashboard · Layered naming · AJAX + DOM + optional Mobile API</p>
     </div>
     <div class="header-right">
-      <span id="req-pill" class="pill" title="Live count of ALL HTTP requests (GET + POST + redirect hops) sent to Moodle in this session, plus cached Moodle version &amp; Mobile API status. Turns amber at 50+ total, red at 150+ total.">0 GET · 0 POST (0 total)</span>
+      <span id="req-pill" class="pill" title="Live count of ALL HTTP requests (GET + POST + redirect hops) in this session plus a rolling 7-day total (personal pacing assumption — Moodle has no built-in default quota). Colors watch session/7d total: amber at 50+, red at 150+.">0 GET · 0 POST (0 total) · 7d: 0</span>
       <button id="toggle-console-btn" class="ghost">Hide Console</button>
       <span id="session-pill" class="pill">Not signed in</span>
     </div>
@@ -1179,26 +1179,34 @@
 
     let currentProbe = null;
     let currentStats = { get: 0, post: 0, total: 0 };
+    let currentRolling = { get: 0, post: 0, total: 0 };
+    let currentWindowDays = 7;
 
-    function updateRequestPill(stats, probe) {
+    function updateRequestPill(stats, probe, rolling, windowDays) {
       if (stats) currentStats = stats;
       if (probe) currentProbe = probe;
+      if (rolling) currentRolling = rolling;
+      if (windowDays) currentWindowDays = windowDays;
       const g = currentStats.get || 0;
       const p = currentStats.post || 0;
       const t = currentStats.total != null ? currentStats.total : g + p;
-      const parts = [`${g} GET · ${p} POST (${t} total)`];
+      const rt = currentRolling.total != null ? currentRolling.total : t;
+      const parts = [`${g} GET · ${p} POST (${t} total)`, `${currentWindowDays}d: ${rt}`];
       if (currentProbe) {
         parts.push(`Moodle ${currentProbe.moodleVersion || '?'}`);
         parts.push(`Mobile API: ${currentProbe.enableMobileWebService ? 'On' : 'Off'}`);
       }
       const pill = $('req-pill');
       pill.textContent = parts.join(' · ');
-      pill.className = 'pill' + (t >= 150 ? ' err' : t >= 50 ? ' warn' : '');
+      pill.className = 'pill' + (rt >= 150 || t >= 150 ? ' err' : rt >= 50 || t >= 50 ? ' warn' : '');
     }
 
     const evSource = new EventSource('/api/sync/events');
     evSource.addEventListener('ready', () => { $('sse-dot').style.background = 'var(--ok)'; });
-    evSource.addEventListener('stats', (ev) => { updateRequestPill(JSON.parse(ev.data), null); });
+    evSource.addEventListener('stats', (ev) => {
+      const payload = JSON.parse(ev.data);
+      updateRequestPill(payload, null, payload.rolling, payload.windowDays);
+    });
     evSource.addEventListener('probe', (ev) => {
       const p = JSON.parse(ev.data);
       renderProbe(p);
@@ -1240,9 +1248,9 @@
       }
       if (status.probe) {
         renderProbe(status.probe);
-        updateRequestPill(status.requestStats, status.probe);
+        updateRequestPill(status.requestStats, status.probe, status.rollingStats, status.requestWindowDays);
       } else if (status.requestStats) {
-        updateRequestPill(status.requestStats, null);
+        updateRequestPill(status.requestStats, null, status.rollingStats, status.requestWindowDays);
       }
       if (status.naming) applyNamingForm(status.naming);
       renderFilterGrid(status.filters || {});

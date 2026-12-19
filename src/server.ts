@@ -6,7 +6,14 @@ import { MoodleClient, normalizeBaseUrl, type RequestStats } from './client.js';
 import { CookieJar } from './cookies.js';
 import { syncCourses } from './downloader.js';
 import { readEnvConfig } from './env.js';
-import { loadManifest, loadSiteProbeCache, saveSiteProbeCache } from './manifest.js';
+import {
+  DEFAULT_REQUEST_WINDOW_DAYS,
+  addRequestHistoryDelta,
+  loadManifest,
+  loadRequestHistory,
+  loadSiteProbeCache,
+  saveSiteProbeCache,
+} from './manifest.js';
 import {
   DEFAULT_CONTENT_FILTERS,
   DEFAULT_NAMING_SETTINGS,
@@ -59,6 +66,9 @@ interface ServerState {
   naming: NamingSettings;
   filters: ContentFilters;
   requestStats: RequestStats;
+  rollingStats: RequestStats;
+  pendingDelta: RequestStats;
+  requestWindowDays: number;
 }
 
 const MAX_BODY_BYTES = 1_048_576; // 1 MiB
@@ -157,6 +167,8 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       : '';
   const initialOutDir = path.resolve(options.outDir ?? envCfg.outDir ?? path.join(process.cwd(), 'courses'));
 
+  const initialHistory = await loadRequestHistory(initialOutDir, DEFAULT_REQUEST_WINDOW_DAYS);
+
   const state: ServerState = {
     baseUrl: initialUrl,
     outDir: initialOutDir,
@@ -173,6 +185,28 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
     naming: { ...DEFAULT_NAMING_SETTINGS },
     filters: { ...DEFAULT_CONTENT_FILTERS },
     requestStats: { get: 0, post: 0, total: 0 },
+    rollingStats: { ...initialHistory.rollingTotal },
+    pendingDelta: { get: 0, post: 0, total: 0 },
+    requestWindowDays: DEFAULT_REQUEST_WINDOW_DAYS,
+  };
+
+  const flushRequestHistory = async (): Promise<void> => {
+    if (state.pendingDelta.total === 0) return;
+    const delta = { ...state.pendingDelta };
+    state.pendingDelta = { get: 0, post: 0, total: 0 };
+    try {
+      state.rollingStats = await addRequestHistoryDelta(state.outDir, delta, state.requestWindowDays);
+    } catch {
+      // Non-fatal; keep in-memory counts accurate.
+      state.pendingDelta.get += delta.get;
+      state.pendingDelta.post += delta.post;
+      state.pendingDelta.total += delta.total;
+    }
+    broadcastEvent(state, 'stats', {
+      ...state.requestStats,
+      rolling: state.rollingStats,
+      windowDays: state.requestWindowDays,
+    });
   };
 
   if (state.probe) {
@@ -189,10 +223,26 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       baseUrl,
       cookieJar,
       onRequest: ({ method, status, stats }) => {
-        if (method === 'GET') state.requestStats.get += 1;
-        else if (method === 'POST') state.requestStats.post += 1;
+        if (method === 'GET') {
+          state.requestStats.get += 1;
+          state.rollingStats.get += 1;
+          state.pendingDelta.get += 1;
+        } else if (method === 'POST') {
+          state.requestStats.post += 1;
+          state.rollingStats.post += 1;
+          state.pendingDelta.post += 1;
+        }
         state.requestStats.total += 1;
-        broadcastEvent(state, 'stats', { ...state.requestStats, lastMethod: method, lastStatus: status, clientTotal: stats.total });
+        state.rollingStats.total += 1;
+        state.pendingDelta.total += 1;
+        broadcastEvent(state, 'stats', {
+          ...state.requestStats,
+          rolling: state.rollingStats,
+          windowDays: state.requestWindowDays,
+          lastMethod: method,
+          lastStatus: status,
+          clientTotal: stats.total,
+        });
       },
     });
     if (state.probe && state.probe.baseUrl === client.baseUrl) {
@@ -273,6 +323,8 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           filters: state.filters,
           namingPreview: buildNamingPreview(state.naming),
           requestStats: state.requestStats,
+          rollingStats: state.rollingStats,
+          requestWindowDays: state.requestWindowDays,
         });
         return;
       }
@@ -754,6 +806,10 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       const msg = (err as Error).message || 'Internal server error';
       pushLog(state, 'error', 'server', msg);
       sendJson(res, 500, { error: msg });
+    } finally {
+      if (state.pendingDelta.total > 0) {
+        await flushRequestHistory();
+      }
     }
   });
 
@@ -770,6 +826,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
     server,
     url,
     close: async () => {
+      await flushRequestHistory();
       for (const client of state.sseClients) {
         try {
           client.end();

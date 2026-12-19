@@ -21,6 +21,7 @@ Cookies.txt
 responses.log
 .moodle-archiver-manifest.json
 .moodle-archiver-site-cache.json
+.moodle-archiver-requests.json
 _audit.json
 MoodleDL.log
 MoodleDownloader.log

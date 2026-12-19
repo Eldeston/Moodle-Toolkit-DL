@@ -9,6 +9,8 @@ import {
   CookieJar,
   MANIFEST_FILENAME,
   MoodleClient,
+  REQUEST_HISTORY_FILENAME,
+  addRequestHistoryDelta,
   buildLinkExport,
   buildNamingPreview,
   buildObsidianIndexes,
@@ -22,6 +24,7 @@ import {
   isPathInside,
   isUnexpectedHtmlResponse,
   loadCourseAudit,
+  loadRequestHistory,
   loadSiteProbeCache,
   normalizeMoodleHtmlForHash,
   parseAjaxCourseState,
@@ -577,5 +580,30 @@ test('client: probe runs only once (cached) and request counter tracks GET/POST 
     }
   } finally {
     await new Promise<void>((resolve) => mock.close(() => resolve()));
+  }
+});
+
+test('manifest: rolling 7-day request history accumulates and prunes expired buckets without secrets', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-req-history-'));
+  try {
+    const day1 = new Date('2026-12-01T12:00:00Z');
+    const day5 = new Date('2026-12-05T12:00:00Z');
+    const day10 = new Date('2026-12-10T12:00:00Z');
+
+    await addRequestHistoryDelta(tmpDir, { get: 10, post: 2, total: 12 }, 7, day1);
+    await addRequestHistoryDelta(tmpDir, { get: 5, post: 1, total: 6 }, 7, day5);
+    const total = await addRequestHistoryDelta(tmpDir, { get: 4, post: 1, total: 5 }, 7, day10);
+
+    // day1 (2026-12-01) is 9 days before day10 -> pruned; day5 + day10 kept.
+    assert.deepEqual(total, { get: 9, post: 2, total: 11 });
+    const loaded = await loadRequestHistory(tmpDir, 7, day10);
+    assert.equal('2026-12-01' in loaded.file.buckets, false);
+    assert.equal('2026-12-05' in loaded.file.buckets, true);
+    assert.equal('2026-12-10' in loaded.file.buckets, true);
+
+    const rawText = await fs.readFile(path.join(tmpDir, REQUEST_HISTORY_FILENAME), 'utf8');
+    assert.doesNotMatch(rawText, /http|cookie|password|sesskey/i);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

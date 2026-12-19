@@ -7,6 +7,11 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.0.1] — 2026-12-20
+### Added
+- **Rolling 7-day persistent HTTP request counter** (`.moodle-archiver-requests.json`, git-ignored, zero credentials/cookies/URLs): tracks daily `GET`/`POST`/`total` buckets across CLI & GUI restarts and auto-prunes entries older than 7 days (a personal pacing assumption, since Moodle has no built-in default rate limit).
+- Displays `7d: <total>` alongside session counts, Moodle version, and Mobile API status in the GUI header pill and CLI summaries.
+
 ## [1.0.0] — 2026-12-20
 ### Initial Release
 - **Session-cookie + internal AJAX engine** (`core_courseformat_get_state`) with Cheerio DOM fallback and recursive `mod_subsection` nesting (works when Mobile Web Services are disabled, e.g., Moodle 4.5.4).

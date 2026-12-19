@@ -4,7 +4,106 @@ import type { ArchiveManifest, ManifestEntry, NamingSettings, SiteProbe } from '
 
 export const MANIFEST_FILENAME = '.moodle-archiver-manifest.json';
 export const SITE_CACHE_FILENAME = '.moodle-archiver-site-cache.json';
+export const REQUEST_HISTORY_FILENAME = '.moodle-archiver-requests.json';
 export const COURSE_AUDIT_FILENAME = '_audit.json';
+export const DEFAULT_REQUEST_WINDOW_DAYS = 7;
+
+export interface DailyRequestBucket {
+  get: number;
+  post: number;
+  total: number;
+}
+
+export interface RequestHistoryFile {
+  version: 1;
+  windowDays: number;
+  buckets: Record<string, DailyRequestBucket>; // keyed by YYYY-MM-DD (UTC)
+}
+
+function utcDateKey(date: Date = new Date()): string {
+  return date.toISOString().slice(0, 10);
+}
+
+function pruneBuckets(
+  buckets: Record<string, DailyRequestBucket>,
+  windowDays: number,
+  now: Date = new Date(),
+): Record<string, DailyRequestBucket> {
+  const cutoffMs = now.getTime() - Math.max(1, windowDays) * 86_400_000;
+  const kept: Record<string, DailyRequestBucket> = {};
+  for (const [day, counts] of Object.entries(buckets)) {
+    const parsedMs = Date.parse(`${day}T00:00:00Z`);
+    if (Number.isFinite(parsedMs) && parsedMs >= cutoffMs) {
+      kept[day] = {
+        get: Math.max(0, Number(counts?.get) || 0),
+        post: Math.max(0, Number(counts?.post) || 0),
+        total: Math.max(0, Number(counts?.total) || 0),
+      };
+    }
+  }
+  return kept;
+}
+
+export function sumRequestBuckets(buckets: Record<string, DailyRequestBucket>): DailyRequestBucket {
+  let get = 0;
+  let post = 0;
+  let total = 0;
+  for (const b of Object.values(buckets)) {
+    get += b.get;
+    post += b.post;
+    total += b.total;
+  }
+  return { get, post, total };
+}
+
+/**
+ * Load non-secret rolling N-day HTTP request counts (default assumption: 7 days,
+ * since Moodle has no built-in default quota). Zero credentials, cookies, or URLs.
+ */
+export async function loadRequestHistory(
+  outDir: string,
+  windowDays = DEFAULT_REQUEST_WINDOW_DAYS,
+  now: Date = new Date(),
+): Promise<{ file: RequestHistoryFile; rollingTotal: DailyRequestBucket }> {
+  let buckets: Record<string, DailyRequestBucket> = {};
+  try {
+    const raw = await fs.readFile(path.join(outDir, REQUEST_HISTORY_FILENAME), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<RequestHistoryFile>;
+    if (parsed && parsed.buckets && typeof parsed.buckets === 'object') {
+      buckets = pruneBuckets(parsed.buckets, windowDays, now);
+    }
+  } catch {
+    // Missing or unreadable history file — start clean.
+  }
+  const file: RequestHistoryFile = { version: 1, windowDays, buckets };
+  return { file, rollingTotal: sumRequestBuckets(buckets) };
+}
+
+/**
+ * Merge a session delta into today's UTC bucket, prune entries older than windowDays,
+ * and write atomically. Never stores credentials, cookies, or URLs.
+ */
+export async function addRequestHistoryDelta(
+  outDir: string,
+  delta: DailyRequestBucket,
+  windowDays = DEFAULT_REQUEST_WINDOW_DAYS,
+  now: Date = new Date(),
+): Promise<DailyRequestBucket> {
+  const { file } = await loadRequestHistory(outDir, windowDays, now);
+  const key = utcDateKey(now);
+  const prev = file.buckets[key] ?? { get: 0, post: 0, total: 0 };
+  file.buckets[key] = {
+    get: prev.get + Math.max(0, delta.get),
+    post: prev.post + Math.max(0, delta.post),
+    total: prev.total + Math.max(0, delta.total),
+  };
+  await fs.mkdir(outDir, { recursive: true });
+  const targetPath = path.join(outDir, REQUEST_HISTORY_FILENAME);
+  const tmpPath = `${targetPath}.tmp`;
+  await fs.writeFile(tmpPath, `${JSON.stringify(file, null, 2)}\n`, 'utf8');
+  await fs.rename(tmpPath, targetPath);
+  return sumRequestBuckets(file.buckets);
+}
 
 /**
  * Persistent non-secret cache of public Moodle site probe results (version & Mobile API flag).

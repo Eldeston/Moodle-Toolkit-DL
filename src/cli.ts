@@ -6,6 +6,7 @@ import { MoodleClient } from './client.js';
 import { CookieJar } from './cookies.js';
 import { syncCourses } from './downloader.js';
 import { loadEnvFile, readEnvConfig } from './env.js';
+import { DEFAULT_REQUEST_WINDOW_DAYS, addRequestHistoryDelta } from './manifest.js';
 import { DEFAULT_CONTENT_FILTERS, DEFAULT_NAMING_SETTINGS } from './naming.js';
 import { formatBytes } from './paths.js';
 import { scanCourse } from './scanner.js';
@@ -406,8 +407,9 @@ async function main(): Promise<void> {
     for (const note of info.notes) {
       console.log(`  - ${note}`);
     }
+    const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
     console.log(
-      `Requests sent:   ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | Moodle ${info.moodleVersion ?? 'unknown'} | Mobile API: ${info.enableMobileWebService ? 'enabled' : 'disabled'}`,
+      `Requests sent:   ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total} | Moodle ${info.moodleVersion ?? 'unknown'} | Mobile API: ${info.enableMobileWebService ? 'enabled' : 'disabled'}`,
     );
     return;
   }
@@ -437,7 +439,10 @@ async function main(): Promise<void> {
     for (const c of courses) {
       console.log(`[${c.id}] ${c.fullname}${c.category ? ` (${c.category})` : ''}`);
     }
-    console.log(`Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total)`);
+    const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
+    console.log(
+      `Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
+    );
     return;
   }
 
@@ -515,7 +520,10 @@ async function main(): Promise<void> {
         `Done in ${(summary.durationMs / 1000).toFixed(1)}s — downloaded: ${summary.downloaded}, skipped: ${summary.skipped}, failed: ${summary.failed}, written: ${formatBytes(summary.bytesWritten)}`,
       );
     }
-    console.log(`Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total)`);
+    const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
+    console.log(
+      `Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
+    );
     if (summary.failed > 0) process.exitCode = 1;
     return;
   }
