@@ -1,0 +1,231 @@
+export type FetchMode = 'ajax-session' | 'dom-fallback' | 'mobile-api';
+
+export type ItemKind =
+  | 'file'
+  | 'markdown'
+  | 'html'
+  | 'link';
+
+export type ModuleKind =
+  | 'resource'
+  | 'folder'
+  | 'assign'
+  | 'page'
+  | 'url'
+  | 'quiz'
+  | 'book'
+  | 'forum'
+  | 'lesson'
+  | 'workshop'
+  | 'label'
+  | 'section_summary'
+  | 'course_summary'
+  | 'description_link'
+  | 'other';
+
+export type FileNameSource = 'site' | 'original';
+export type CourseLabelMode = 'fullname' | 'shortname' | 'custom';
+
+export interface NamingSettings {
+  /** 'site' keeps the Moodle display title; 'original' prefers the server filename (Content-Disposition). */
+  fileNameSource: FileNameSource;
+  /** Prefix sections, subsections, and activity folders with Moodle display order (e.g. "01 Week 1"). */
+  indexFolders: boolean;
+  /** Prefix individual files with Moodle display order (e.g. "01 Slides.pdf"). */
+  indexFiles: boolean;
+  /** Zero-padding width for indices (2 -> "01", 3 -> "001"). */
+  indexPadWidth: 2 | 3;
+  /** Prefix filenames with the course label (layered on top of indexing / fileNameSource). */
+  prefixWithCourse: boolean;
+  /** Which course label to use for the course prefix / {course} token. */
+  courseLabelMode: CourseLabelMode;
+  /** Custom label used when courseLabelMode is 'custom'. */
+  customCourseLabel: string;
+  /** Separator used between layered filename parts (e.g. " - ", "_", " "). */
+  separator: string;
+  /** Optional custom filename template. When blank, layers compose automatically.
+   * Tokens: {course}, {section}, {subsection}, {index}, {title}
+   */
+  customTemplate: string;
+  /** Clean accidental copy-paste noise like "(1)", "(2)", "Copy of", "_copy", or repeated separators. */
+  cleanHumanNoise: boolean;
+}
+
+export interface ContentFilters {
+  resource: boolean;
+  folder: boolean;
+  assign: boolean;
+  page: boolean;
+  url: boolean;
+  quiz: boolean;
+  book: boolean;
+  forum: boolean;
+  lesson: boolean;
+  workshop: boolean;
+  summaries: boolean;
+  labels: boolean;
+  descriptionLinks: boolean;
+}
+
+export interface SiteProbe {
+  baseUrl: string;
+  reachable: boolean;
+  siteName: string;
+  moodleVersion: string | null;
+  loginType: number | null;
+  enableWebServices: boolean;
+  enableMobileWebService: boolean;
+  recommendedMode: FetchMode;
+  notes: string[];
+}
+
+export interface CourseSummary {
+  id: number;
+  fullname: string;
+  shortname?: string;
+  viewUrl: string;
+  category?: string;
+}
+
+export interface CourseSectionNode {
+  id: string;
+  number: number;
+  title: string;
+  /** Nesting chain of sanitized folder names, e.g. ["01 Week 1", "Lectures"]. */
+  pathParts: string[];
+  parentId?: string;
+  isSubsection: boolean;
+  summaryHtml: string;
+}
+
+export interface ArchiveItem {
+  /** Stable unique identifier used in the incremental manifest. */
+  key: string;
+  courseId: number;
+  courseName: string;
+  courseShortName?: string;
+  /** Display order within its parent section/module (1-based) for layered indexing. */
+  orderIndex?: number;
+  sectionPath: string[];
+  sectionTitle?: string;
+  subsectionTitle?: string;
+  /** Optional activity subfolder inside the section (e.g. folder, assign, quiz, book). */
+  moduleFolder?: string;
+  moduleId?: string;
+  moduleType: ModuleKind;
+  kind: ItemKind;
+  title: string;
+  /** Relative path within course folder (before filename collision resolution). */
+  relativePath: string;
+  /** Remote URL to fetch (for files or deferred link target lookup). */
+  url?: string;
+  /** Pre-rendered text content (for markdown, html, or .url files). */
+  content?: string;
+  /** Content hash for change detection on generated markdown/html/link files. */
+  contentHash?: string;
+  /** Known size in bytes if reported by Moodle or pre-rendered. */
+  sizeBytes?: number;
+  /** Extra status/warnings discovered during scanning. */
+  warning?: string;
+  /** Optional file name hint when the server must supply the final name via Content-Disposition. */
+  filenameFromResponse?: boolean;
+  /** True for generated metadata files (summaries/descriptions) that keep leading "_" sorting. */
+  isMetaFile?: boolean;
+  /** Structured assessment metadata (populated for assignments to build Obsidian deadline/status indexes). */
+  assessmentMeta?: {
+    submitted: boolean | null;
+    submissionStatus: string;
+    grade: string;
+    deadlines: Array<{ label: string; value: string }>;
+  };
+}
+
+export interface NotedFormItem {
+  sectionPath: string[];
+  title: string;
+  moduleType: string;
+}
+
+export interface CourseScanResult {
+  course: CourseSummary;
+  source: 'ajax' | 'dom';
+  courseSummaryHtml?: string;
+  sections: CourseSectionNode[];
+  items: ArchiveItem[];
+  /** Form/poll modules (feedback, choice, survey, questionnaire) noted unlinked in indexes. */
+  notedForms?: NotedFormItem[];
+  warnings: string[];
+  scannedAt: string;
+}
+
+export interface DryRunCourseReport {
+  courseId: number;
+  courseName: string;
+  source: 'ajax' | 'dom';
+  totalItems: number;
+  newItems: number;
+  modifiedItems: number;
+  unchangedItems: number;
+  sectionCount: number;
+  subsectionCount: number;
+  knownBytes: number;
+  byModuleType: Record<string, number>;
+  byKind: Record<string, number>;
+  warnings: string[];
+}
+
+export interface DownloadProgressEvent {
+  phase: 'start' | 'item-start' | 'item-done' | 'item-skip' | 'item-error' | 'complete';
+  completed: number;
+  total: number;
+  bytesWritten: number;
+  item?: ArchiveItem;
+  savedPath?: string;
+  error?: string;
+}
+
+export interface SyncOptions {
+  outDir: string;
+  dryRun?: boolean;
+  concurrency?: number;
+  force?: boolean;
+  linkFormat?: 'url' | 'html';
+  includeHtmlSnapshots?: boolean;
+  useLongPaths?: boolean;
+  naming?: Partial<NamingSettings>;
+  selectedKeys?: string[];
+  onProgress?: (event: DownloadProgressEvent) => void;
+  signal?: AbortSignal;
+}
+
+export interface SyncSummary {
+  dryRun: boolean;
+  outDir: string;
+  courses: DryRunCourseReport[];
+  downloaded: number;
+  skipped: number;
+  failed: number;
+  bytesWritten: number;
+  errors: Array<{ key: string; title: string; url?: string; error: string }>;
+  durationMs: number;
+}
+
+export interface ManifestEntry {
+  key: string;
+  courseId: number;
+  relativePath: string;
+  savedPath: string;
+  url?: string;
+  contentHash?: string;
+  sizeBytes: number;
+  etag?: string;
+  lastModified?: string;
+  downloadedAt: string;
+}
+
+export interface ArchiveManifest {
+  version: 1;
+  baseUrl: string;
+  updatedAt: string;
+  entries: Record<string, ManifestEntry>;
+}

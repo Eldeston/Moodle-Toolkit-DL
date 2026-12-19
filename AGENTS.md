@@ -1,0 +1,74 @@
+# Moodle Workspace — Root Agent Notes
+
+## Workspace Architecture
+This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **standalone Node.js / TypeScript Moodle Archiver** (CLI + local web GUI). The three upstream open-source repositories live under `modules/` as reference modules:
+
+```text
+.
+├── AGENTS.md                        # Root AI workflow & workspace rules (this file)
+├── .agents/skills/
+│   ├── moodle-archiver/SKILL.md     # Primary skill for the Node.js/TS CLI & GUI
+│   └── moodle-course-sync/SKILL.md  # Legacy skill for Mobile-API sites (modules/moodle-dl)
+├── package.json / tsconfig.json     # Node.js >=22 + TypeScript + pnpm
+├── pnpm-workspace.yaml              # Allows esbuild build script for tsx
+├── src/                             # Core TS library, CLI, HTTP/SSE server & GUI HTML
+│   ├── client.ts, cookies.ts, env.ts, mobile.ts, naming.ts, obsidian.ts
+│   ├── scanner.ts, downloader.ts, manifest.ts, paths.ts, html.ts
+│   ├── types.ts, cli.ts, server.ts, index.ts
+│   └── gui/index.html               # Local single-page web GUI (zero external CDNs)
+├── docs/ARCHITECTURE.md             # Technical architecture & security reference
+├── test/core.test.ts                # Native node:test suite
+├── .venv/                           # Python 3.13 venv (editable pointer -> modules/moodle-dl)
+├── courses/                         # Git-ignored target folder for downloaded courses
+└── modules/
+    ├── moodle-dl/                   # C0D3D3V/Moodle-DL (GPL-3.0, Python) — local fixes applied
+    ├── moodle-buddy/                # marcelreppi/moodle-buddy (AGPL-3.0, TypeScript extension)
+    └── download-all-files/          # BBBaden-Moodle-userscripts/Download-All-Files (MIT, JS userscript)
+```
+
+> **License & attribution:** Adapt with proper attribution (never copy without honoring terms). Reference licenses: `moodle-dl` (**GPL-3.0**), `moodle-buddy` (**AGPL-3.0**), `download-all-files` (**MIT**). Root code is clean-room TypeScript (**MIT**).
+> **Submodule note:** `modules/*` are stock Git submodules defined in `.gitmodules` (zero runtime dependency on them; not bundled in the npm package).
+
+## Target Moodle 4.5+ Findings (Mobile Web Services Disabled)
+- Tested configuration pattern: **Moodle 4.5.4** (includes `mod_subsection`), standard username/password login (`typeoflogin: 1`)
+- **Blocker for Mobile API (`moodle-dl`):** `enablewebservices: 0`, `enablemobilewebservice: 0` (`/login/token.php` returns `enablewsdescription`).
+- **Solution implemented in `src/`:** Session-cookie auth + Moodle's internal AJAX endpoint (`/lib/ajax/service.php?sesskey=...&info=core_courseformat_get_state`) + Cheerio DOM fallback.
+
+## Toolchain & Commands
+- `node`: `v24.21.0`, `pnpm`: `12.28.0` (on Windows, install/modify packages with `BypassSandbox: true`).
+- Verify changes with: `pnpm run typecheck`, `pnpm test`, `pnpm run build`.
+- Run CLI: `pnpm run dev -- <probe|courses|dry-run|sync|gui> ...`
+- Run GUI: `pnpm run gui` (strictly bound to `127.0.0.1:4310`).
+
+## Mandatory Safety Rule — Live Moodle Sites
+- **Never send live HTTP requests to a real Moodle website** (including `probe`, `login`, `courses`, `dry-run`, or `sync`) without **explicitly warning the user first** and getting confirmation.
+- Keep the **fail-closed confirmation gates** intact: live CLI commands (`probe`, `courses`, `dry-run`, `sync`) require interactive `yes` (or `--yes` in non-interactive shells); the GUI sends zero requests on startup and gates entry once via `#confirm-gate` per browser session.
+- Keep all automated tests (`pnpm test`) **100% offline** using synthetic fixtures and local loopback servers.
+- Always remind the user that even a full `dry-run` makes HTTP requests to activity pages (use `--fast` for a 2-request-per-course check) and recommend polite concurrency (`3–5`).
+
+## Design & Environment Invariants
+- **Obsidian indexes (`_Index.md`):** Use **standard GitHub Flavored Markdown links only** (`[Title](encoded/relative/path.ext)`) — **zero `[[wikilinks]]`**. Merge course/section/subsection summary at the top, separated from the outline by `---`.
+- **Assignments (`assign`):** Separate `_Assessment Instructions.md` (with deadlines) and `_Graded Feedback.md` (with submitted indicator, grade, and feedback). **Exclude student's own uploaded submission files**; keep `Brief/` and `Feedback/`.
+- **Form / poll modules (`feedback`, `choice`, `survey`, `questionnaire`):** Note them **unlinked** in `_Index.md` without fetching or downloading them.
+- **Safety & secrets:** Never expose passwords or cookie values over `/api/status`; keep `.env`, `Cookies.txt`, `courses/`, `.moodle-archiver-manifest.json`, and `_audit.json` private and git-ignored.
+- **Toolchain gotchas:**
+  - `pnpm` v12 reads `allowBuilds` from `pnpm-workspace.yaml` (not `package.json`'s `pnpm.onlyBuiltDependencies`).
+  - Keep VS Code `.venv` terminal auto-activation disabled (`python.terminal.activateEnvironment: false` in `.vscode/settings.json`).
+  - On Windows PowerShell 5.1, prefer short scratch `.py` scripts over complex quoted `python -c "..."` one-liners.
+
+## Versioning Policy
+- Current release: **`v1.0.0`** (see [CHANGELOG.md](CHANGELOG.md)).
+- Bump **minor** (`v1.x.0`, e.g., `v1.1.0`) when adding support for a newly discovered Moodle version.
+- Bump **patch** (`v1.0.x`, e.g., `v1.0.1`) for new features, improvements, or bug fixes.
+
+## Documentation & Verification
+- User guide & strong live-site warnings: [README.md](README.md)
+- Technical architecture, API routes & security model: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- Always run offline verification after edits: `pnpm run typecheck`, `pnpm test` (15/15), `pnpm run build`.
+
+## Next Roadmap Ideas
+- [ ] Run first live `dry-run --fast`, full `dry-run`, and `sync` against enrolled courses (with explicit user confirmation first)
+- [ ] Add optional `yt-dlp` hook for embedded external video streams (if `yt-dlp` / `ffmpeg` are installed)
+- [ ] Add browser-session / Playwright SSO helper if a campus requires SSO/MFA
+- [x] Convert `modules/*` to real `.gitmodules` (kept clean & stock)
+- Never commit or share `.env`, `config.json`, `Cookies.txt`, session tokens, `.moodle-archiver-manifest.json`, `_audit.json`, or course credentials.

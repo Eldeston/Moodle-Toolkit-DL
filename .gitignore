@@ -1,0 +1,32 @@
+# Node.js / TypeScript (new root tool)
+node_modules/
+dist/
+build/
+.env
+.env.*
+!.env.example
+*.tsbuildinfo
+
+# Python / Moodle-DL reference venv
+.venv/
+__pycache__/
+*.pyc
+.ruff_cache/
+
+# Downloaded courses, credentials, and local state
+/courses
+config.json
+moodle_state.db
+Cookies.txt
+responses.log
+.moodle-archiver-manifest.json
+.moodle-archiver-site-cache.json
+_audit.json
+MoodleDL.log
+MoodleDownloader.log
+
+# IDE / OS
+/.idea
+/.vscode/launch.json
+.DS_Store
+Thumbs.db

@@ -1,0 +1,40 @@
+{
+  "name": "moodle-archiver",
+  "version": "1.0.0",
+  "description": "Standalone Node.js/TypeScript Moodle course archiver (AJAX + DOM + optional GUI) designed for Moodle 4.x/4.5+ sites even when Mobile Web Services are disabled.",
+  "type": "module",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE",
+    ".env.example"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "bin": {
+    "moodle-archiver": "./dist/cli.js"
+  },
+  "scripts": {
+    "dev": "tsx src/cli.ts",
+    "gui": "tsx src/cli.ts gui",
+    "build": "tsc -p tsconfig.json && node -e \"const fs=require('node:fs'); fs.mkdirSync('dist/gui',{recursive:true}); fs.copyFileSync('src/gui/index.html','dist/gui/index.html');\"",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "prepublishOnly": "pnpm run typecheck && pnpm test && pnpm run build",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "cheerio": "^1.0.0",
+    "turndown": "^7.2.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/turndown": "^5.0.5",
+    "tsx": "^4.19.0",
+    "typescript": "^5.8.0"
+  }
+}
