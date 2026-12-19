@@ -25,6 +25,10 @@ _audit.json
 MoodleDL.log
 MoodleDownloader.log
 
+# Local reference modules (not needed for the standalone tool)
+/modules/
+/.gitmodules
+
 # IDE / OS
 /.idea
 /.vscode/launch.json

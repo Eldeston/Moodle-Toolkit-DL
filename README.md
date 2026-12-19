@@ -1,4 +1,4 @@
-# Moodle Archiver
+# Moodle-Toolkit-DL
 
 Standalone **Node.js / TypeScript** Moodle course archiver (CLI + local web GUI) built for **Moodle 4.x / 4.5+** sites — including campuses where Mobile Web Services are disabled.
 
@@ -171,21 +171,23 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for module responsibilities, HT
 ```text
 .
 ├── README.md                        # User documentation & safety warnings (this file)
-├── AGENTS.md                        # Root AI workflow rules & target site findings
+├── CHANGELOG.md                     # Release notes & versioning policy
+├── LICENSE                          # MIT License
+├── AGENTS.md                        # Root AI workflow rules
 ├── docs/ARCHITECTURE.md             # Technical architecture & API reference
 ├── .env.example                     # Safe template for private .env config
 ├── .agents/skills/
 │   ├── moodle-archiver/SKILL.md     # Skill for the root Node.js/TS tool
-│   └── moodle-course-sync/SKILL.md  # Legacy skill for Mobile-API sites (modules/moodle-dl)
+│   └── moodle-course-sync/SKILL.md  # Legacy skill for Mobile-API sites
 ├── src/                             # Core TS library, CLI, HTTP/SSE server & GUI HTML
 ├── test/core.test.ts                # 100% offline node:test suite
-├── courses/                         # Git-ignored download destination
-├── .venv/                           # Python 3.13 venv (linked to modules/moodle-dl)
-└── modules/                         # Upstream reference repositories
-    ├── moodle-dl/                   # C0D3D3V/Moodle-DL (GPL-3.0)
-    ├── moodle-buddy/                # marcelreppi/moodle-buddy (AGPL-3.0)
-    └── download-all-files/          # BBBaden-Moodle-userscripts/Download-All-Files (MIT)
+└── courses/                         # Git-ignored download destination
 ```
 
-## License & Attribution
-Clean-room TypeScript implementation (**MIT**) informed by public Moodle endpoints and patterns documented in the three reference repositories under `modules/`. Each reference module remains under its own original license (`moodle-dl`: **GPL-3.0**, `moodle-buddy`: **AGPL-3.0**, `download-all-files`: **MIT**).
+## License, Inspiration & Attribution
+Clean-room TypeScript implementation (**MIT**, see [LICENSE](LICENSE)). This tool has **zero runtime or build dependency** on any external Moodle downloader repository and bundles no third-party source code.
+
+Design and protocol patterns were inspired by these open-source projects (each remains under its own original license):
+- [C0D3D3V/Moodle-DL](https://github.com/C0D3D3V/Moodle-DL) — **GPL-3.0** (Python Mobile API archiver, assignment/summary organization ideas)
+- [marcelreppi/moodle-buddy](https://github.com/marcelreppi/moodle-buddy) — **AGPL-3.0** (TypeScript browser extension, resilient Moodle DOM parsing patterns)
+- [BBBaden-Moodle-userscripts/Download-All-Files](https://github.com/BBBaden-Moodle-userscripts/Download-All-Files) — **MIT** (`core_courseformat_get_state` AJAX endpoint & `mod_subsection` nesting ideas)

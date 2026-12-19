@@ -1,5 +1,5 @@
 {
-  "name": "moodle-archiver",
+  "name": "moodle-toolkit-dl",
   "version": "1.0.0",
   "description": "Standalone Node.js/TypeScript Moodle course archiver (AJAX + DOM + optional GUI) designed for Moodle 4.x/4.5+ sites even when Mobile Web Services are disabled.",
   "type": "module",
@@ -16,7 +16,7 @@
     "node": ">=22.0.0"
   },
   "bin": {
-    "moodle-archiver": "./dist/cli.js"
+    "moodle-toolkit-dl": "./dist/cli.js"
   },
   "scripts": {
     "dev": "tsx src/cli.ts",

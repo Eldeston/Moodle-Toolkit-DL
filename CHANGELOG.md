@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes to **Moodle Archiver** are documented here.
+All notable changes to **Moodle-Toolkit-DL** are documented here.
 
 ## Versioning Policy
 - **Major (`vX.0.0`):** Breaking architecture or CLI/API changes.

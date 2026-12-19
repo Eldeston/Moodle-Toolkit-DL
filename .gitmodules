@@ -1,9 +1,0 @@
-[submodule "modules/moodle-dl"]
-	path = modules/moodle-dl
-	url = https://github.com/C0D3D3V/Moodle-DL.git
-[submodule "modules/moodle-buddy"]
-	path = modules/moodle-buddy
-	url = https://github.com/marcelreppi/moodle-buddy.git
-[submodule "modules/download-all-files"]
-	path = modules/download-all-files
-	url = https://github.com/BBBaden-Moodle-userscripts/Download-All-Files.git
