@@ -936,6 +936,22 @@
       pill.className = 'pill ' + (ok ? 'ok' : '');
       $('logout-btn').classList.toggle('hidden', !ok);
       $('load-courses-btn').disabled = !ok;
+
+      // Lock Sign In inputs/buttons while already authenticated (Sign Out remains enabled).
+      ['login-user', 'login-pass', 'login-btn', 'cookies-text', 'cookies-btn', 'env-login-btn'].forEach((id) => {
+        const el = $(id);
+        if (el) el.disabled = ok;
+      });
+      document.querySelectorAll('.tab[data-tab]').forEach((btn) => {
+        btn.disabled = ok;
+      });
+      $('tab-password').style.opacity = ok ? '0.52' : '1';
+      $('tab-cookies').style.opacity = ok ? '0.52' : '1';
+
+      if (ok && !$('auth-msg').textContent) {
+        $('auth-msg').textContent = 'Signed in — click Sign Out above to switch accounts.';
+        $('auth-msg').className = 'msg ok';
+      }
       updateCourseButtons();
     }
 
