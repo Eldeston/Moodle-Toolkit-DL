@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { isSafeRelativePath } from './paths.js';
 import type { ArchiveManifest, ManifestEntry, NamingSettings, SiteProbe } from './types.js';
 
 export const MANIFEST_FILENAME = '.moodle-archiver-manifest.json';
@@ -197,7 +198,14 @@ export async function loadCourseAudit(outDir: string, courseFolder: string): Pro
     const raw = await fs.readFile(getCourseAuditPath(outDir, courseFolder), 'utf8');
     const parsed = JSON.parse(raw) as Partial<CourseAuditFile>;
     if (parsed && parsed.version === 1 && parsed.items && typeof parsed.items === 'object') {
-      return parsed as CourseAuditFile;
+      // Drop entries whose localPath could escape the course folder (tampered/corrupt file).
+      const items: Record<string, CourseAuditEntry> = {};
+      for (const [key, entry] of Object.entries(parsed.items)) {
+        if (entry && typeof entry === 'object' && isSafeRelativePath(entry.localPath)) {
+          items[key] = entry;
+        }
+      }
+      return { ...(parsed as CourseAuditFile), items };
     }
   } catch {
     // Missing or unreadable audit file.
@@ -228,6 +236,20 @@ export function createEmptyManifest(baseUrl: string): ArchiveManifest {
   };
 }
 
+/**
+ * Keep only manifest entries whose relativePath stays inside outDir.
+ * Unsafe entries are dropped (and re-downloaded to a fresh, sanitized path on the next sync).
+ */
+function filterSafeManifestEntries(entries: Record<string, ManifestEntry>): Record<string, ManifestEntry> {
+  const safe: Record<string, ManifestEntry> = {};
+  for (const [key, entry] of Object.entries(entries)) {
+    if (entry && typeof entry === 'object' && isSafeRelativePath(entry.relativePath)) {
+      safe[key] = entry;
+    }
+  }
+  return safe;
+}
+
 export async function loadManifest(outDir: string, baseUrl: string): Promise<ArchiveManifest> {
   const filePath = getManifestPath(outDir);
   try {
@@ -238,7 +260,7 @@ export async function loadManifest(outDir: string, baseUrl: string): Promise<Arc
         version: 1,
         baseUrl: parsed.baseUrl || baseUrl,
         updatedAt: parsed.updatedAt || new Date().toISOString(),
-        entries: parsed.entries,
+        entries: filterSafeManifestEntries(parsed.entries),
       };
     }
   } catch {

@@ -51,24 +51,30 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
 - **Assignments (`assign`):** Separate `_Assessment Instructions.md` (with deadlines) and `_Graded Feedback.md` (with submitted indicator, grade, and feedback). **Exclude student's own uploaded submission files**; keep `Brief/` and `Feedback/`.
 - **Form / poll modules (`feedback`, `choice`, `survey`, `questionnaire`):** Note them **unlinked** in `_Index.md` without fetching or downloading them.
 - **Safety & secrets:** Never expose passwords or cookie values over `/api/status`; keep `.env`, `Cookies.txt`, `courses/`, `.moodle-archiver-manifest.json`, and `_audit.json` private and git-ignored.
+- **GUI request guard:** Keep `checkLoopbackRequest()` in `src/server.ts` running before every route (Host allow-list, Origin / `Sec-Fetch-Site` check, `application/json`-only `POST`). Never add CORS headers, and any new GUI `fetch` must send `Content-Type: application/json`.
+- **Sync state:** Never reset `state.syncing` / `abortController` in the shared error handler; only `/api/sync`'s own `finally` may clear them.
+- **Write containment:** All disk writes go through `toFsPath()` (throws outside `outDir`); stored manifest / `_audit.json` paths are filtered by `isSafeRelativePath()` on load.
 - **Toolchain gotchas:**
   - `pnpm` v12 reads `allowBuilds` from `pnpm-workspace.yaml` (not `package.json`'s `pnpm.onlyBuiltDependencies`).
   - Keep VS Code `.venv` terminal auto-activation disabled (`python.terminal.activateEnvironment: false` in `.vscode/settings.json`).
   - On Windows PowerShell 5.1, prefer short scratch `.py` scripts over complex quoted `python -c "..."` one-liners.
 
 ## Versioning Policy
-- Current release: **`v1.0.1`** (see [CHANGELOG.md](CHANGELOG.md)).
+- Current release: **`v1.0.2`** (see [CHANGELOG.md](CHANGELOG.md)).
 - Bump **minor** (`v1.x.0`, e.g., `v1.1.0`) when adding support for a newly discovered Moodle version.
 - Bump **patch** (`v1.0.x`, e.g., `v1.0.1`) for new features, improvements, or bug fixes.
 
 ## Documentation & Verification
 - User guide & strong live-site warnings: [README.md](README.md)
 - Technical architecture, API routes & security model: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Always run offline verification after edits: `pnpm run typecheck`, `pnpm test` (15/15), `pnpm run build`.
+- Always run offline verification after edits: `pnpm run typecheck`, `pnpm test` (19/19), `pnpm run build`.
 
 ## Next Roadmap Ideas
 - [ ] Run first live `dry-run --fast`, full `dry-run`, and `sync` against enrolled courses (with explicit user confirmation first)
 - [ ] Add optional `yt-dlp` hook for embedded external video streams (if `yt-dlp` / `ffmpeg` are installed)
 - [ ] Add browser-session / Playwright SSO helper if a campus requires SSO/MFA
 - [x] Convert `modules/*` to real `.gitmodules` (kept clean & stock)
+- [x] Harden local GUI against CSRF / DNS rebinding and tampered manifest paths (`v1.0.2`)
+- [ ] Split `src/scanner.ts` (~1.9k lines) into per-activity modules
+- [ ] Reserve the sync slot before `/api/sync`'s scan phase (two near-simultaneous sync requests can both pass the `409` check while scanning)
 - Never commit or share `.env`, `config.json`, `Cookies.txt`, session tokens, `.moodle-archiver-manifest.json`, `_audit.json`, or course credentials.

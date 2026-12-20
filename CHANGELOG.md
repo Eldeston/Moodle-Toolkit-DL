@@ -7,6 +7,18 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.0.2] — 2026-12-20
+### Security
+- **Local GUI request guard (`checkLoopbackRequest`)** against CSRF and DNS rebinding. Previously any website open in the same browser could send a CORS-"simple" `POST` (e.g. `text/plain`) to `127.0.0.1:4310`, sign in via `/api/auth/env`, and trigger `/api/sync` with an arbitrary `outDir`, bypassing the client-side `#confirm-gate`. Now every request must carry a loopback `Host` (`127.0.0.1` / `localhost` / `[::1]` + port), a matching `Origin` and same-origin `Sec-Fetch-Site` when present, and every `POST` must be `application/json` (`403` / `415` otherwise).
+- **Write containment for stored paths:** `.moodle-archiver-manifest.json` and `_audit.json` entries with unsafe paths (`..`, absolute, drive letters, backslashes, NUL) are dropped on load (`isSafeRelativePath()`), and `toFsPath()` now throws if a resolved write target falls outside `outDir`.
+
+### Fixed
+- An unrelated failing GUI request (e.g. `/api/courses`) no longer resets `syncing` / the `AbortController` mid-sync, which previously disabled **Cancel** and allowed a second concurrent sync.
+
+### Tests & Docs
+- Added 2 offline tests (GUI request guard, tampered manifest/audit paths) → **19/19**.
+- Updated `README.md`, `docs/ARCHITECTURE.md`, `AGENTS.md`, and the `moodle-archiver` skill (security model, test list, invariants, test counts).
+
 ## [1.0.1] — 2026-12-20
 ### Added
 - **Rolling 7-day persistent HTTP request counter** (`.moodle-archiver-requests.json`, git-ignored, zero credentials/cookies/URLs): tracks daily `GET`/`POST`/`total` buckets across CLI & GUI restarts and auto-prunes entries older than 7 days (a personal pacing assumption, since Moodle has no built-in default rate limit).

@@ -74,6 +74,55 @@ interface ServerState {
 const MAX_BODY_BYTES = 1_048_576; // 1 MiB
 const MAX_LOGS = 400;
 
+/**
+ * Loopback request guard (anti-CSRF / anti-DNS-rebinding).
+ *  - Host must be one of our own loopback authorities (blocks DNS rebinding).
+ *  - Origin, when a browser sends it, must match one of those authorities (blocks cross-site pages).
+ *  - Sec-Fetch-Site, when present, must be same-origin or none.
+ *  - POST bodies must be declared application/json, which forces a CORS preflight that we never approve.
+ * Returns an error message, or null when the request is allowed.
+ */
+export function checkLoopbackRequest(
+  req: Pick<http.IncomingMessage, 'headers' | 'method'>,
+  bindHost: string,
+  port: number,
+): { status: number; error: string } | null {
+  const allowedHosts = new Set(
+    [bindHost, '127.0.0.1', 'localhost', '[::1]'].map((h) => `${h.toLowerCase()}:${port}`),
+  );
+  const hostHeader = (req.headers.host ?? '').trim().toLowerCase();
+  if (!allowedHosts.has(hostHeader)) {
+    return { status: 403, error: 'Forbidden: unexpected Host header (local dashboard only).' };
+  }
+
+  const origin = req.headers.origin;
+  if (origin !== undefined) {
+    let originAuthority = '';
+    try {
+      const parsed = new URL(origin);
+      originAuthority = parsed.protocol === 'http:' ? parsed.host.toLowerCase() : '';
+    } catch {
+      originAuthority = '';
+    }
+    if (!allowedHosts.has(originAuthority)) {
+      return { status: 403, error: 'Forbidden: cross-origin requests are not allowed.' };
+    }
+  }
+
+  const fetchSite = req.headers['sec-fetch-site'];
+  if (typeof fetchSite === 'string' && fetchSite !== 'same-origin' && fetchSite !== 'none') {
+    return { status: 403, error: 'Forbidden: cross-site requests are not allowed.' };
+  }
+
+  if ((req.method ?? 'GET').toUpperCase() === 'POST') {
+    const contentType = String(req.headers['content-type'] ?? '').toLowerCase();
+    if (!contentType.split(';')[0]!.trim().startsWith('application/json')) {
+      return { status: 415, error: 'Unsupported Media Type: POST requests must use application/json.' };
+    }
+  }
+  return null;
+}
+
 function sendJson(res: http.ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -290,7 +339,14 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
 
   const server = http.createServer(async (req, res) => {
     try {
-      const reqUrl = new URL(req.url ?? '/', `http://${req.headers.host ?? `${host}:${port}`}`);
+      const boundAddr = server.address();
+      const boundPort = typeof boundAddr === 'object' && boundAddr ? boundAddr.port : port;
+      const rejection = checkLoopbackRequest(req, host, boundPort);
+      if (rejection) {
+        sendJson(res, rejection.status, { error: rejection.error });
+        return;
+      }
+      const reqUrl = new URL(req.url ?? '/', `http://${host}:${boundPort}`);
       const pathname = reqUrl.pathname;
       const method = (req.method ?? 'GET').toUpperCase();
 
@@ -801,8 +857,8 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
 
       sendJson(res, 404, { error: `Unknown endpoint: ${method} ${pathname}` });
     } catch (err) {
-      state.syncing = false;
-      state.abortController = null;
+      // Note: do NOT reset state.syncing / abortController here — a failing unrelated request
+      // must never orphan a running sync. /api/sync cleans up in its own finally block.
       const msg = (err as Error).message || 'Internal server error';
       pushLog(state, 'error', 'server', msg);
       sendJson(res, 500, { error: msg });

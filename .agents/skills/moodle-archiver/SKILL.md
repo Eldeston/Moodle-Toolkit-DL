@@ -63,7 +63,7 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 ## Build & Verify
 ```powershell
 pnpm run typecheck
-pnpm test   # 15/15 offline tests
+pnpm test   # 19/19 offline tests
 pnpm run build
 ```
 
@@ -72,3 +72,4 @@ pnpm run build
 - Never log, commit, or persist passwords, `MoodleSession` values, `Cookies.txt`, or `courses/`.
 - Passwords entered via `--login` or the GUI stay strictly in memory for the login POST and are discarded immediately after capturing the session cookie.
 - For sites that *do* enable the Mobile Web Service API, `moodle-course-sync` (`modules/moodle-dl`) remains available as a secondary option.
+- The local GUI server rejects foreign `Host`, cross-site `Origin` / `Sec-Fetch-Site`, and non-JSON `POST` requests (`403` / `415`). Open it only via `http://127.0.0.1:<port>` or `http://localhost:<port>`.

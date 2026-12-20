@@ -108,6 +108,9 @@ pnpm run gui -- --url https://moodle.example.edu --out .\courses
 ```
 Launch the GUI, then open `http://127.0.0.1:4310` and accept the single confirmation modal to enter the dashboard (no Moodle requests are sent before you confirm):
 
+> [!NOTE]
+> The local server only answers its own dashboard page. Requests with a foreign `Host` header (DNS rebinding), a cross-site `Origin` / `Sec-Fetch-Site`, or a non-JSON `POST` body are rejected with `403` / `415`, so other websites open in your browser cannot drive the GUI. Open it via `http://127.0.0.1:<port>` or `http://localhost:<port>` only.
+
 ### 4. CLI Usage
 ```powershell
 # Inspect site (no login required; still prompts for live-site confirmation)
@@ -172,7 +175,7 @@ All automated tests run **100% offline** using synthetic fixtures and a local lo
 
 ```powershell
 pnpm run typecheck   # Strict TypeScript check (tsc --noEmit)
-pnpm test            # 15 offline unit/integration tests (node:test)
+pnpm test            # 19 offline unit/integration tests (node:test)
 pnpm run build       # Compile to dist/ and copy GUI asset
 ```
 

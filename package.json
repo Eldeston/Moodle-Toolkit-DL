@@ -1,6 +1,6 @@
 {
   "name": "moodle-toolkit-dl",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Standalone Node.js/TypeScript Moodle course archiver (AJAX + DOM + optional GUI) designed for Moodle 4.x/4.5+ sites even when Mobile Web Services are disabled.",
   "type": "module",
   "license": "MIT",

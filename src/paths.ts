@@ -115,10 +115,27 @@ export function ensureUniqueRelativePath(candidate: string, used: Set<string>): 
 }
 
 /**
- * Apply Windows extended-length path prefix when requested and running on win32.
+ * Validate a stored POSIX-style relative path (from the manifest or `_audit.json`).
+ * Rejects absolute paths, drive letters, UNC prefixes, backslashes, NUL bytes, and
+ * `.` / `..` segments so a tampered state file can never redirect writes outside outDir.
+ */
+export function isSafeRelativePath(relativePath: unknown): relativePath is string {
+  if (typeof relativePath !== 'string') return false;
+  const rel = relativePath.trim();
+  if (!rel || rel.includes('\u0000') || rel.includes('\\')) return false;
+  if (rel.startsWith('/') || /^[a-zA-Z]:/.test(rel)) return false;
+  return rel.split('/').every((seg) => seg !== '' && seg !== '.' && seg !== '..');
+}
+
+/**
+ * Resolve a relative path inside baseDir (throwing on traversal) and apply the Windows
+ * extended-length path prefix when requested and running on win32.
  */
 export function toFsPath(baseDir: string, relativePath: string, useLongPaths = false): string {
   const resolved = path.resolve(baseDir, ...relativePath.split('/').filter(Boolean));
+  if (!isPathInside(baseDir, resolved)) {
+    throw new Error(`Refusing to write outside the output folder: ${relativePath}`);
+  }
   if (useLongPaths && process.platform === 'win32' && !resolved.startsWith('\\\\?\\')) {
     if (resolved.startsWith('\\\\')) {
       return `\\\\?\\UNC\\${resolved.slice(2)}`;

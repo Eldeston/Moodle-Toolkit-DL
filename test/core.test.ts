@@ -22,8 +22,10 @@ import {
   htmlToMarkdown,
   inferExtensionFromContentType,
   isPathInside,
+  isSafeRelativePath,
   isUnexpectedHtmlResponse,
   loadCourseAudit,
+  loadManifest,
   loadRequestHistory,
   loadSiteProbeCache,
   normalizeMoodleHtmlForHash,
@@ -37,8 +39,36 @@ import {
   saveSiteProbeCache,
   startGuiServer,
   syncCourses,
+  toFsPath,
   type CourseScanResult,
 } from '../src/index.js';
+
+/** Raw loopback request so tests can set Host / Origin / Sec-Fetch-Site freely (fetch forbids Host). */
+function rawRequest(
+  baseUrl: string,
+  options: { method?: string; path: string; headers?: Record<string, string>; body?: string },
+): Promise<{ status: number; body: string }> {
+  const target = new URL(options.path, baseUrl);
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: target.hostname,
+        port: target.port,
+        path: target.pathname,
+        method: options.method ?? 'GET',
+        headers: options.headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: Buffer.concat(chunks).toString('utf8') }));
+      },
+    );
+    req.on('error', reject);
+    if (options.body) req.write(options.body);
+    req.end();
+  });
+}
 
 test('paths: sanitizes Windows-invalid chars, reserved names, HTML tags, and trailing dots', () => {
   assert.equal(sanitizeSegment('<span>Week 1: Intro?</span>...'), 'Week 1_ Intro_');
@@ -603,6 +633,102 @@ test('manifest: rolling 7-day request history accumulates and prunes expired buc
 
     const rawText = await fs.readFile(path.join(tmpDir, REQUEST_HISTORY_FILENAME), 'utf8');
     assert.doesNotMatch(rawText, /http|cookie|password|sesskey/i);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('server guard: rejects foreign Host (DNS rebinding), cross-origin, cross-site, and non-JSON POSTs', async () => {
+  const srv = await startGuiServer({ port: 0, defaultUrl: 'https://moodle.example.edu' });
+  try {
+    const port = new URL(srv.url).port;
+    const jsonPost = (headers: Record<string, string>) =>
+      rawRequest(srv.url, {
+        method: 'POST',
+        path: '/api/naming/preview',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: '{}',
+      });
+
+    // DNS rebinding: attacker hostname resolving to 127.0.0.1.
+    const rebinding = await rawRequest(srv.url, { path: '/api/status', headers: { Host: `evil.example:${port}` } });
+    assert.equal(rebinding.status, 403);
+    assert.doesNotMatch(rebinding.body, /moodle\.example\.edu/);
+
+    // Cross-origin browser page.
+    assert.equal((await jsonPost({ Origin: 'https://evil.example' })).status, 403);
+    assert.equal((await jsonPost({ Origin: 'null' })).status, 403);
+    assert.equal((await jsonPost({ Origin: `https://127.0.0.1:${port}` })).status, 403);
+
+    // Fetch metadata says cross-site.
+    assert.equal((await jsonPost({ 'Sec-Fetch-Site': 'cross-site' })).status, 403);
+
+    // "Simple" CORS POST (text/plain, no preflight) must not reach a live endpoint.
+    const simplePost = await rawRequest(srv.url, {
+      method: 'POST',
+      path: '/api/auth/env',
+      headers: { 'Content-Type': 'text/plain' },
+      body: '{}',
+    });
+    assert.equal(simplePost.status, 415);
+    const noTypePost = await rawRequest(srv.url, { method: 'POST', path: '/api/sync', body: '{}' });
+    assert.equal(noTypePost.status, 415);
+
+    // Legitimate same-origin GUI requests (127.0.0.1 and localhost) still work.
+    assert.equal(
+      (await jsonPost({ Origin: `http://127.0.0.1:${port}`, 'Sec-Fetch-Site': 'same-origin' })).status,
+      200,
+    );
+    assert.equal(
+      (await jsonPost({ Host: `localhost:${port}`, Origin: `http://localhost:${port}` })).status,
+      200,
+    );
+    assert.equal((await rawRequest(srv.url, { path: '/', headers: { 'Sec-Fetch-Site': 'none' } })).status, 200);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('paths/manifest: tampered manifest and _audit.json paths can never escape outDir', async () => {
+  assert.equal(isSafeRelativePath('Course/01 Week 1/Notes.pdf'), true);
+  for (const bad of ['../evil.txt', 'Course/../../evil.txt', '/etc/passwd', 'C:/Windows/evil.dll', 'C:evil', 'a\\..\\b', 'a//b', './a', '', 42]) {
+    assert.equal(isSafeRelativePath(bad), false, `expected unsafe: ${String(bad)}`);
+  }
+  const root = path.join(os.tmpdir(), 'moodle-root');
+  assert.throws(() => toFsPath(root, '../escape.txt'), /outside the output folder/);
+  if (process.platform === 'win32') {
+    // Backslashes are path separators only on Windows.
+    assert.throws(() => toFsPath(root, 'sub/..\\..\\escape.txt'), /outside the output folder/);
+  }
+  assert.equal(toFsPath(root, 'sub/file.txt'), path.join(root, 'sub', 'file.txt'));
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-tamper-'));
+  try {
+    const entry = (relativePath: string) => ({ key: relativePath, courseId: 1, relativePath, sizeBytes: 1, downloadedAt: '' });
+    await fs.writeFile(
+      path.join(tmpDir, MANIFEST_FILENAME),
+      JSON.stringify({
+        version: 1,
+        baseUrl: 'https://lms.example.edu',
+        entries: { ok: entry('Course/ok.pdf'), bad: entry('../../outside.pdf'), abs: entry('C:/outside.pdf') },
+      }),
+    );
+    const manifest = await loadManifest(tmpDir, 'https://lms.example.edu');
+    assert.deepEqual(Object.keys(manifest.entries), ['ok']);
+
+    await fs.mkdir(path.join(tmpDir, 'Course'), { recursive: true });
+    await fs.writeFile(
+      path.join(tmpDir, 'Course', COURSE_AUDIT_FILENAME),
+      JSON.stringify({
+        version: 1,
+        items: {
+          ok: { key: 'ok', localPath: 'Brief/brief.pdf', status: 'downloaded' },
+          bad: { key: 'bad', localPath: '../../outside.pdf', status: 'downloaded' },
+        },
+      }),
+    );
+    const audit = await loadCourseAudit(tmpDir, 'Course');
+    assert.deepEqual(Object.keys(audit?.items ?? {}), ['ok']);
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
