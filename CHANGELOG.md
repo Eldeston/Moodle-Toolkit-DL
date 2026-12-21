@@ -18,7 +18,7 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - Added 3 offline tests → **40/40**.
 
 ### Improved
-- **GUI navigation & ergonomics (`src/gui/index.html`):** Added a quick step-navigation bar (`1. Site & Auth` · `2. Courses` · `3. Naming & Cleanup` · `4. Sync & ZIP` · `Quick Guide`) with smooth scroll offsets and inline **Preview Local Cleanup** / **Clean Existing Files (Offline)** controls.
+- **GUI navigation & ergonomics (`src/gui/index.html`):** Added a quick step-navigation bar (`1. Site & Auth` · `2. Courses` · `3. Naming & Cleanup` · `4. Sync & ZIP` · `Quick Guide`) with smooth scroll offsets, side-by-side **Content & Duplicate Cleanup** + **Formatting & Risk Notice** layout (eliminating vertical scroll bloat and layout jumps), inline **Preview / Format & Clean Local Files (Offline)** controls, and a **Purge Pulled Courses** button (`POST /api/archive/purge` / CLI `purge`) that deletes pulled course folders, `_audit.json`, `Moodle Archive Index.md`, and `.moodle-archiver-manifest.json` while preserving request-optimization metadata (`.moodle-archiver-site-cache.json`, `.moodle-archiver-requests.json`, `.moodle-archiver-settings.json`, and `.obsidian/`).
 - **Request & I/O optimizations (`src/server.ts`, `src/downloader.ts`):**
   - GUI `/api/sync` now validates a `lastScansSignature` hash of `naming + filters + cleanup + linkFormat + includeHtmlSnapshots`: reuses the dry-run scan with **0 extra scan requests** when settings match, and automatically re-scans if settings changed after dry-run.
   - Per-course duplicate analysis reuses cached `fileSha1` from manifest entries when `sizeBytes` matches, avoiding redundant full-file hashing on large repeat syncs.

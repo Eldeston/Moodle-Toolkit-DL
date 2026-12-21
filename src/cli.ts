@@ -2,7 +2,7 @@
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
-import { cleanExistingArchive, describeCleanupRisks } from './cleanup.js';
+import { cleanExistingArchive, describeCleanupRisks, purgeArchivedCourses } from './cleanup.js';
 import { MoodleClient } from './client.js';
 import { CookieJar } from './cookies.js';
 import { syncCourses } from './downloader.js';
@@ -76,6 +76,7 @@ Commands:
   dry-run     Scan selected courses and report exact item counts without downloading
   sync        Download courses into --out with incremental manifest tracking
   cleanup     Apply configured cleanup rules to existing local files in --out (100% offline, 0 requests)
+  purge       Delete pulled course folders & manifest in --out (keeps site probe cache, request history & settings)
   zip         Package archived courses in --out as a clean .zip (no audit/tool metadata, offline)
   gui         Launch the local web dashboard GUI (binds strictly to 127.0.0.1)
 
@@ -561,6 +562,36 @@ async function main(): Promise<void> {
     console.log(
       `Tip: Open "${args.outDir}" as an Obsidian vault (highly recommended) for easy navigation across <Folder> Index.md files and Graph View.`,
     );
+    return;
+  }
+
+  if (args.command === 'purge') {
+    if (!args.acceptLiveNotice) {
+      if (!input.isTTY) {
+        throw new Error('Confirmation required to purge pulled courses. Re-run interactively or pass --yes.');
+      }
+      console.warn(
+        `\n[Purge] This will delete all pulled course folders, _audit.json files, Moodle Archive Index.md, and .moodle-archiver-manifest.json inside:\n` +
+          `  ${args.outDir}\n` +
+          `  Preserved for request optimization: .moodle-archiver-site-cache.json, .moodle-archiver-requests.json, .moodle-archiver-settings.json.\n`,
+      );
+      const rl = readline.createInterface({ input, output });
+      try {
+        const answer = (await rl.question('Type "yes" to purge pulled courses: ')).trim().toLowerCase();
+        if (answer !== 'y' && answer !== 'yes') {
+          throw new Error('Cancelled by user.');
+        }
+      } finally {
+        rl.close();
+      }
+    }
+    const res = await purgeArchivedCourses(args.outDir);
+    console.log(
+      `Purged ${res.coursesRemoved.length} course folder(s)${res.removedManifest ? ' + manifest' : ''}${res.removedRootIndex ? ' + root index' : ''}.`,
+    );
+    if (res.preservedFiles.length > 0) {
+      console.log(`Preserved optimization metadata: ${res.preservedFiles.join(', ')}`);
+    }
     return;
   }
 

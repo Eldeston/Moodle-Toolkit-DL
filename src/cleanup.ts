@@ -5,6 +5,10 @@ import path from 'node:path';
 import { applyMarkdownCleanup } from './html.js';
 import {
   COURSE_AUDIT_FILENAME,
+  MANIFEST_FILENAME,
+  REQUEST_HISTORY_FILENAME,
+  SETTINGS_FILENAME,
+  SITE_CACHE_FILENAME,
   loadCourseAudit,
   loadManifest,
   saveCourseAudit,
@@ -582,6 +586,94 @@ export async function cleanExistingArchive(
 
   if (manifestDirty && !dryRun) {
     await saveManifest(resolvedOut, manifest);
+  }
+
+  return summary;
+}
+
+export interface PurgeArchiveOptions {
+  /** Optional list of specific course folder names to purge; omits all course folders when unset. */
+  courseFolders?: string[];
+}
+
+export interface PurgeArchiveSummary {
+  outDir: string;
+  coursesRemoved: string[];
+  removedManifest: boolean;
+  removedRootIndex: boolean;
+  /** Optimization/config metadata files intentionally preserved on disk. */
+  preservedFiles: string[];
+}
+
+const PRESERVED_OPTIMIZATION_FILES = [
+  SITE_CACHE_FILENAME,
+  REQUEST_HISTORY_FILENAME,
+  SETTINGS_FILENAME,
+] as const;
+
+/**
+ * Purge pulled course folders (including their per-course `_audit.json`), root `Moodle Archive Index.md`,
+ * and `.moodle-archiver-manifest.json` from `outDir`, while strictly preserving request-optimization
+ * and preference metadata (`.moodle-archiver-site-cache.json`, `.moodle-archiver-requests.json`,
+ * `.moodle-archiver-settings.json`) and any `.obsidian/` vault settings.
+ */
+export async function purgeArchivedCourses(
+  outDir: string,
+  options: PurgeArchiveOptions = {},
+): Promise<PurgeArchiveSummary> {
+  const resolvedOut = path.resolve(outDir);
+  const summary: PurgeArchiveSummary = {
+    outDir: resolvedOut,
+    coursesRemoved: [],
+    removedManifest: false,
+    removedRootIndex: false,
+    preservedFiles: [],
+  };
+
+  let entries;
+  try {
+    entries = await fs.readdir(resolvedOut, { withFileTypes: true });
+  } catch {
+    return summary;
+  }
+
+  const targetFolders =
+    options.courseFolders && options.courseFolders.length > 0
+      ? options.courseFolders.filter((name) => {
+          const abs = path.resolve(resolvedOut, name);
+          return isPathInside(resolvedOut, abs) && abs !== resolvedOut && !name.startsWith('.') && !SKIP_DIRS.has(name);
+        })
+      : entries
+          .filter((e) => e.isDirectory() && !e.name.startsWith('.') && !SKIP_DIRS.has(e.name))
+          .map((e) => e.name)
+          .sort((a, b) => a.localeCompare(b));
+
+  for (const folder of targetFolders) {
+    const abs = path.resolve(resolvedOut, folder);
+    if (!isPathInside(resolvedOut, abs) || abs === resolvedOut) continue;
+    await fs.rm(abs, { recursive: true, force: true });
+    summary.coursesRemoved.push(folder);
+  }
+
+  const purgingAll = !options.courseFolders || options.courseFolders.length === 0;
+  if (purgingAll) {
+    const manifestAbs = path.join(resolvedOut, MANIFEST_FILENAME);
+    if (await fs.access(manifestAbs).then(() => true).catch(() => false)) {
+      await fs.rm(manifestAbs, { force: true });
+      summary.removedManifest = true;
+    }
+    const rootIdxAbs = path.join(resolvedOut, ROOT_INDEX_FILENAME);
+    if (await fs.access(rootIdxAbs).then(() => true).catch(() => false)) {
+      await fs.rm(rootIdxAbs, { force: true });
+      summary.removedRootIndex = true;
+    }
+  }
+
+  for (const keep of PRESERVED_OPTIMIZATION_FILES) {
+    const keepAbs = path.join(resolvedOut, keep);
+    if (await fs.access(keepAbs).then(() => true).catch(() => false)) {
+      summary.preservedFiles.push(keep);
+    }
   }
 
   return summary;

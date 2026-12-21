@@ -68,7 +68,8 @@ flowchart LR
 | `GET /api/sync/events` | SSE stream emitting `ready`, `console`, `scan`, `progress`, and `done`. |
 | `GET /api/archive` | Reads manifest summary (enforces `isPathInside` containment). |
 | `POST /api/archive/zip` | Streams a clean `.zip` package of `outDir` (excludes `_audit.json`, manifests, caches, settings, and `.obsidian/`). |
-| `POST /api/archive/cleanup` | Runs configured cleanup rules offline against existing archived files in `outDir` (0 Moodle requests; supports `dryRun` preview). |
+| `POST /api/archive/cleanup` | Runs configured formatting & cleanup rules offline against existing archived files in `outDir` (0 Moodle requests; supports `dryRun` preview). |
+| `POST /api/archive/purge` | Deletes pulled course folders, `_audit.json`, `Moodle Archive Index.md`, and `.moodle-archiver-manifest.json` while preserving site probe cache, 7-day request history, saved settings, and `.obsidian/`. |
 
 ---
 

@@ -55,6 +55,7 @@ import {
   parseAssignmentHtml,
   parseCourseDom,
   parseEnvContent,
+  purgeArchivedCourses,
   readEnvConfig,
   readableLinkLabel,
   redactText,
@@ -2178,6 +2179,45 @@ test('server: POST /api/archive/cleanup runs offline and /api/naming/preview per
 
     const cleaned = await fs.readFile(path.join(courseDir, 'Note.md'), 'utf8');
     assert.equal(cleaned, '# My Heading\n\n- hello world\n');
+
+    // Populate optimization/config metadata + manifest + root index + .obsidian, then purge via API.
+    await fs.writeFile(path.join(tmpDir, 'Demo Course', COURSE_AUDIT_FILENAME), '{}', 'utf8');
+    await fs.writeFile(path.join(tmpDir, MANIFEST_FILENAME), '{"version":1,"entries":{}}', 'utf8');
+    await fs.writeFile(path.join(tmpDir, 'Moodle Archive Index.md'), '# Index\n', 'utf8');
+    await fs.writeFile(path.join(tmpDir, '.moodle-archiver-site-cache.json'), '{"https://moodle.example.edu":{}}', 'utf8');
+    await fs.writeFile(path.join(tmpDir, REQUEST_HISTORY_FILENAME), '{"version":1,"windowDays":7,"buckets":{}}', 'utf8');
+    await fs.mkdir(path.join(tmpDir, '.obsidian'), { recursive: true });
+    await fs.writeFile(path.join(tmpDir, '.obsidian', 'app.json'), '{}', 'utf8');
+
+    const purgeRes = await fetch(`${srv.url}/api/archive/purge`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ outDir: tmpDir }),
+    }).then((r) => r.json()) as {
+      coursesRemoved: string[];
+      removedManifest: boolean;
+      removedRootIndex: boolean;
+      preservedFiles: string[];
+    };
+    assert.deepEqual(purgeRes.coursesRemoved, ['Demo Course']);
+    assert.equal(purgeRes.removedManifest, true);
+    assert.equal(purgeRes.removedRootIndex, true);
+    assert.equal(purgeRes.preservedFiles.includes('.moodle-archiver-site-cache.json'), true);
+    assert.equal(purgeRes.preservedFiles.includes(REQUEST_HISTORY_FILENAME), true);
+    assert.equal(purgeRes.preservedFiles.includes(SETTINGS_FILENAME), true);
+
+    // Course folder, manifest & root index are gone; optimization metadata & .obsidian remain intact.
+    await assert.rejects(fs.access(path.join(tmpDir, 'Demo Course')));
+    await assert.rejects(fs.access(path.join(tmpDir, MANIFEST_FILENAME)));
+    await assert.rejects(fs.access(path.join(tmpDir, 'Moodle Archive Index.md')));
+    await fs.access(path.join(tmpDir, '.moodle-archiver-site-cache.json'));
+    await fs.access(path.join(tmpDir, REQUEST_HISTORY_FILENAME));
+    await fs.access(path.join(tmpDir, SETTINGS_FILENAME));
+    await fs.access(path.join(tmpDir, '.obsidian', 'app.json'));
+
+    // Direct helper check on empty dir is safe & idempotent.
+    const emptyPurge = await purgeArchivedCourses(tmpDir);
+    assert.deepEqual(emptyPurge.coursesRemoved, []);
   } finally {
     await srv.close();
     await fs.rm(tmpDir, { recursive: true, force: true });

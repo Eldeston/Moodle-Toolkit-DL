@@ -3,7 +3,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cleanExistingArchive } from './cleanup.js';
+import { cleanExistingArchive, purgeArchivedCourses } from './cleanup.js';
 import { MoodleClient, normalizeBaseUrl, type RequestStats } from './client.js';
 import { CookieJar } from './cookies.js';
 import { syncCourses } from './downloader.js';
@@ -1113,6 +1113,36 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           'ok',
           'cleanup',
           `Offline cleanup ${result.dryRun ? 'preview' : 'complete'}: ${result.coursesScanned} course(s), ${result.markdownCleaned} Markdown cleaned, ${result.renamed} renamed, ${result.deduplicated} deduplicated (${(result.bytesSaved / 1024).toFixed(1)} KiB saved), ${result.duplicateGroups.length} duplicate group(s) found.`,
+        );
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/archive/purge') {
+        if (state.syncing) {
+          sendJson(res, 409, { error: 'Cannot purge pulled courses while a sync is active.' });
+          return;
+        }
+        const body = await readJsonBody<{
+          outDir?: string;
+          courseFolders?: string[];
+        }>(req);
+        const targetOut = body.outDir && body.outDir.trim() ? path.resolve(body.outDir.trim()) : state.outDir;
+        pushLog(
+          state,
+          'warn',
+          'purge',
+          `Purging pulled courses and sync manifest in ${targetOut} (keeping site probe cache, 7d request history & saved settings)...`,
+        );
+        const result = await purgeArchivedCourses(targetOut, {
+          courseFolders: Array.isArray(body.courseFolders) && body.courseFolders.length > 0 ? body.courseFolders : undefined,
+        });
+        state.lastSummary = null;
+        pushLog(
+          state,
+          'ok',
+          'purge',
+          `Purged ${result.coursesRemoved.length} course folder(s)${result.removedManifest ? ' + manifest' : ''}${result.removedRootIndex ? ' + archive index' : ''}. Preserved: ${result.preservedFiles.join(', ') || 'none'}.`,
         );
         sendJson(res, 200, result);
         return;
