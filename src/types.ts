@@ -51,6 +51,21 @@ export interface NamingSettings {
   cleanHumanNoise: boolean;
 }
 
+export interface CleanupSettings {
+  /** Add read-only duplicate badges (e.g. "same file as Week 03") in <Section> Index.md (default: true). */
+  markDuplicates: boolean;
+  /** Clean Markdown formatting noise (NBSP, trailing blank-line spaces, loose lists, escaped bold list dots) while keeping code blocks & 2-space line breaks intact (default: false). */
+  cleanMarkdownBody: boolean;
+  /** Replace underscores with spaces in generated Markdown # headings, skipping code/data filenames and backticks (default: false). */
+  cleanHeadingUnderscores: boolean;
+  /** Insert missing space after explicit academic prefixes like "Week 01What" -> "Week 01 What" without splitting camelCase (default: false). */
+  cleanGluedPrefixes: boolean;
+  /** Within each course, keep only the canonical (earliest-section, shallowest) copy of byte-identical non-code files and link later indexes to it (default: false). */
+  dedupeFiles: boolean;
+  /** Within the same section, suppress Label notes that duplicate a Forum post (>=90% similarity, >=120 chars, no unique extra links/files) (default: false). */
+  dedupeSectionLabels: boolean;
+}
+
 export interface ContentFilters {
   resource: boolean;
   folder: boolean;
@@ -96,6 +111,8 @@ export interface CourseSectionNode {
   parentId?: string;
   isSubsection: boolean;
   summaryHtml: string;
+  /** Direct Moodle URL for this section/subsection (for quick side-by-side comparison). */
+  viewUrl?: string;
 }
 
 export interface ArchiveItem {
@@ -144,6 +161,8 @@ export interface NotedFormItem {
   sectionPath: string[];
   title: string;
   moduleType: string;
+  /** Optional custom note (e.g. "empty forum — no posts"). Defaults to form/poll note when omitted. */
+  note?: string;
 }
 
 export interface CourseScanResult {
@@ -165,7 +184,11 @@ export interface DryRunCourseReport {
   totalItems: number;
   newItems: number;
   modifiedItems: number;
+  /** Items whose local file will be renamed/upgraded in-place to match changed naming/format settings (0 re-downloads). */
+  migratedItems: number;
   unchangedItems: number;
+  /** True when the active naming/link format differs from the previously synced archive format. */
+  formatChanged: boolean;
   sectionCount: number;
   subsectionCount: number;
   knownBytes: number;
@@ -174,13 +197,38 @@ export interface DryRunCourseReport {
   warnings: string[];
 }
 
+export interface DuplicateGroupReport {
+  courseName: string;
+  /** Canonical POSIX relative path kept on disk. */
+  kept: string;
+  /** Duplicate POSIX relative paths detected (either linked/removed or marked read-only). */
+  duplicates: string[];
+  action: 'deduplicated' | 'marked';
+}
+
 export interface DownloadProgressEvent {
-  phase: 'start' | 'item-start' | 'item-done' | 'item-skip' | 'item-error' | 'complete';
+  phase: 'start' | 'item-start' | 'item-done' | 'item-skip' | 'item-migrate' | 'item-error' | 'complete';
   completed: number;
   total: number;
   bytesWritten: number;
+  /** Running count of brand-new files saved so far in this sync. */
+  newCount?: number;
+  /** Running count of existing files whose content was updated so far in this sync. */
+  updatedCount?: number;
+  /** Running count of files upgraded/renamed locally so far in this sync. */
+  migratedCount?: number;
+  /** Running count of unchanged or size-capped skipped files so far in this sync. */
+  skippedCount?: number;
+  /** Running count of failed items so far in this sync. */
+  failedCount?: number;
   item?: ArchiveItem;
   savedPath?: string;
+  /** Previous relative path when an item was renamed/upgraded to a new naming format. */
+  previousPath?: string;
+  /** Reason a file/note was written: new file, content update, or naming/format upgrade. */
+  changeKind?: 'new' | 'updated' | 'format-upgraded';
+  /** Reason an item was skipped (e.g. 'unchanged' or 'exceeds-size-limit'). */
+  skipReason?: 'unchanged' | 'exceeds-size-limit';
   error?: string;
 }
 
@@ -188,11 +236,14 @@ export interface SyncOptions {
   outDir: string;
   dryRun?: boolean;
   concurrency?: number;
+  /** Optional per-file download size limit in MiB (0 or omitted = unlimited). */
+  maxFileSizeMb?: number;
   force?: boolean;
   linkFormat?: 'url' | 'html';
   includeHtmlSnapshots?: boolean;
   useLongPaths?: boolean;
   naming?: Partial<NamingSettings>;
+  cleanup?: Partial<CleanupSettings>;
   selectedKeys?: string[];
   onProgress?: (event: DownloadProgressEvent) => void;
   signal?: AbortSignal;
@@ -202,10 +253,23 @@ export interface SyncSummary {
   dryRun: boolean;
   outDir: string;
   courses: DryRunCourseReport[];
+  /** Total files written (new + updated). */
   downloaded: number;
+  /** Existing files whose content changed and were overwritten/updated. */
+  updated: number;
+  /** Items upgraded/renamed locally to a new naming or link format without re-downloading. */
+  migrated: number;
+  /** Stale legacy files or verified byte-identical duplicates purged during sync. */
+  purged: number;
+  /** Cross-section byte-identical files collapsed to a canonical copy when dedupeFiles is enabled. */
+  deduplicated: number;
+  /** Files skipped because they exceeded the configured maxFileSizeMb limit. */
+  skippedLarge: number;
   skipped: number;
   failed: number;
   bytesWritten: number;
+  /** Per-course summary of detected duplicate groups showing which canonical file was kept. */
+  duplicateGroups: DuplicateGroupReport[];
   errors: Array<{ key: string; title: string; url?: string; error: string }>;
   durationMs: number;
 }
@@ -215,8 +279,14 @@ export interface ManifestEntry {
   courseId: number;
   relativePath: string;
   savedPath: string;
+  /** Original server filename (Content-Disposition / URL basename) for offline format re-naming. */
+  originalFilename?: string;
   url?: string;
   contentHash?: string;
+  /** SHA-1 hash of the saved file bytes (used for per-course duplicate detection & deduplication). */
+  fileSha1?: string;
+  /** Canonical POSIX relative path when this item was deduplicated onto an earlier-section copy. */
+  duplicateOf?: string;
   sizeBytes: number;
   etag?: string;
   lastModified?: string;
@@ -227,5 +297,7 @@ export interface ArchiveManifest {
   version: 1;
   baseUrl: string;
   updatedAt: string;
+  /** Deterministic fingerprint of the last-used naming & linkFormat settings. */
+  formatSignature?: string;
   entries: Record<string, ManifestEntry>;
 }

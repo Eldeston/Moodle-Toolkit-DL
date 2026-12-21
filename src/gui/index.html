@@ -7,33 +7,34 @@
   <style>
     :root {
       color-scheme: dark;
-      --bg: #0b0f17;
-      --surface: #121826;
-      --surface-2: #192235;
-      --border: #26324a;
-      --text: #e6ecf5;
-      --muted: #93a4c3;
-      --accent: #5ea0ff;
-      --accent-hover: #7bb2ff;
-      --ok: #38c985;
-      --warn: #f0b44c;
-      --err: #f26b6b;
+      --bg: #000000;
+      --surface: #0a0a0a;
+      --surface-2: #141414;
+      --border: #222222;
+      --text: #f0f0f0;
+      --muted: #8a8a8a;
+      --accent: #e5e5e5;
+      --accent-hover: #ffffff;
+      --ok: #34d399;
+      --warn: #fbbf24;
+      --err: #f87171;
       --radius: 12px;
       --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
       --mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
     }
     * { box-sizing: border-box; }
+    html { scroll-behavior: smooth; }
     body {
       margin: 0;
       font-family: var(--font);
-      background: radial-gradient(circle at top right, #142038 0%, var(--bg) 52%);
+      background: #000000;
       color: var(--text);
       min-height: 100vh;
     }
     header {
       padding: 15px 24px;
       border-bottom: 1px solid var(--border);
-      background: rgba(11, 15, 23, 0.88);
+      background: rgba(0, 0, 0, 0.94);
       backdrop-filter: blur(8px);
       display: flex;
       align-items: center;
@@ -100,7 +101,7 @@
       width: 22px;
       height: 22px;
       border-radius: 6px;
-      background: rgba(94, 160, 255, 0.16);
+      background: rgba(255, 255, 255, 0.1);
       color: var(--accent);
       font-size: 0.76rem;
       margin-right: 8px;
@@ -153,20 +154,20 @@
       cursor: pointer;
       transition: background 0.15s, border-color 0.15s;
     }
-    button:hover:not(:disabled) { border-color: var(--accent); background: #212e47; }
-    button.primary { background: var(--accent); border-color: var(--accent); color: #07111f; }
-    button.primary:hover:not(:disabled) { background: var(--accent-hover); }
-    button.danger { border-color: rgba(242, 107, 107, 0.45); color: var(--err); }
+    button:hover:not(:disabled) { border-color: #555555; background: #1f1f1f; }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #000000; }
+    button.primary:hover:not(:disabled) { background: var(--accent-hover); border-color: var(--accent-hover); }
+    button.danger { border-color: rgba(248, 113, 113, 0.45); color: var(--err); }
     button.ghost { padding: 5px 9px; font-size: 0.74rem; }
     button:disabled { opacity: 0.46; cursor: not-allowed; }
     .tabs { display: flex; gap: 6px; margin-bottom: 8px; flex-wrap: wrap; }
     .tab { padding: 6px 11px; font-size: 0.78rem; border-radius: 7px; }
-    .tab.active { background: rgba(94, 160, 255, 0.18); border-color: var(--accent); color: var(--accent); }
+    .tab.active { background: rgba(255, 255, 255, 0.12); border-color: #666666; color: #ffffff; }
     .meta-list, .preview-box {
       margin: 10px 0 0;
       padding: 10px 12px;
       border-radius: 8px;
-      background: #0c121e;
+      background: #050505;
       border: 1px solid var(--border);
       font-size: 0.8rem;
       display: grid;
@@ -174,7 +175,7 @@
     }
     .meta-row { display: flex; justify-content: space-between; gap: 12px; }
     .meta-row span:first-child { color: var(--muted); }
-    .preview-path { font-family: var(--mono); font-size: 0.74rem; color: #9ec5ff; word-break: break-all; }
+    .preview-path { font-family: var(--mono); font-size: 0.74rem; color: #d4d4d4; word-break: break-all; }
     .course-list { display: grid; gap: 8px; max-height: 210px; overflow-y: auto; margin-top: 10px; }
     .course-item {
       display: flex;
@@ -194,9 +195,9 @@
     .table-wrap { max-height: 340px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
     table { width: 100%; border-collapse: collapse; font-size: 0.79rem; }
     th, td { text-align: left; padding: 7px 9px; border-bottom: 1px solid var(--border); }
-    th { position: sticky; top: 0; background: #162033; color: var(--muted); font-weight: 600; z-index: 1; }
+    th { position: sticky; top: 0; background: #121212; color: var(--muted); font-weight: 600; z-index: 1; }
     td input[type="checkbox"] { width: auto; }
-    .tag { display: inline-block; padding: 2px 6px; border-radius: 5px; font-size: 0.7rem; background: rgba(94, 160, 255, 0.14); color: var(--accent); }
+    .tag { display: inline-block; padding: 2px 6px; border-radius: 5px; font-size: 0.7rem; background: rgba(255, 255, 255, 0.1); color: #e0e0e0; }
     .progress-track { height: 10px; background: var(--surface-2); border-radius: 999px; overflow: hidden; border: 1px solid var(--border); }
     .progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent), var(--ok)); transition: width 0.2s; }
     .hint { font-size: 0.73rem; color: var(--muted); margin-top: 4px; }
@@ -227,14 +228,14 @@
       max-width: 270px;
       padding: 7px 9px;
       border-radius: 8px;
-      border: 1px solid var(--border);
-      background: #0c121e;
+      border: 1px solid #333333;
+      background: #0e0e0e;
       color: var(--text);
       font-size: 0.72rem;
       font-weight: 400;
       line-height: 1.4;
       white-space: normal;
-      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.55);
+      box-shadow: 0 10px 26px rgba(0, 0, 0, 0.85);
       pointer-events: none;
       opacity: 0;
       transition: opacity 0.12s;
@@ -266,36 +267,79 @@
     .msg.ok { color: var(--ok); }
     .msg.err { color: var(--err); }
     .notice-banner {
-      padding: 11px 14px;
+      padding: 10px 14px;
       border-radius: 10px;
-      border: 1px solid rgba(240, 180, 76, 0.45);
-      background: rgba(240, 180, 76, 0.08);
-      color: #f4d28b;
+      border: 1px solid var(--border);
+      background: #0c0c0c;
+      color: var(--muted);
       font-size: 0.8rem;
       line-height: 1.45;
     }
+    .notice-banner strong { color: var(--text); }
+    .step-nav {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding: 8px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: #060606;
+    }
+    .step-nav a {
+      text-decoration: none;
+      color: var(--muted);
+      font-size: 0.76rem;
+      font-weight: 500;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid transparent;
+      background: var(--surface-2);
+      transition: border-color 0.12s, color 0.12s;
+    }
+    .step-nav a:hover { color: var(--text); border-color: #444444; }
+    .obsidian-tip {
+      margin-left: auto;
+      font-size: 0.75rem;
+      color: var(--muted);
+    }
+    .obsidian-tip strong { color: var(--ok); }
+    .card[id], .grid-2[id], details[id] { scroll-margin-top: 86px; }
+    .cleanup-warn {
+      margin-top: 8px;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      background: rgba(251, 191, 36, 0.06);
+      color: #fde68a;
+      font-size: 0.76rem;
+      line-height: 1.45;
+    }
+    .cleanup-warn strong { color: var(--warn); }
+    .cleanup-warn ul { margin: 5px 0 0; padding-left: 16px; color: #e5e5e5; }
+    .cleanup-warn li { margin: 2px 0; }
     .hidden { display: none !important; }
     .gate-backdrop {
       position: fixed;
       inset: 0;
       z-index: 100;
-      background: rgba(7, 10, 16, 0.92);
+      background: rgba(0, 0, 0, 0.94);
       backdrop-filter: blur(8px);
       display: grid;
       place-items: center;
       padding: 20px;
     }
     .gate-card {
-      max-width: 520px;
+      max-width: 500px;
       width: 100%;
       background: var(--surface);
-      border: 1px solid rgba(240, 180, 76, 0.5);
+      border: 1px solid #2e2e2e;
       border-radius: 14px;
       padding: 24px 26px;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.9);
     }
-    .gate-card h2 { margin: 0 0 10px; font-size: 1.12rem; color: #f6d58b; }
-    .gate-card p { margin: 0 0 10px; font-size: 0.86rem; line-height: 1.5; color: var(--text); }
+    .gate-card h2 { margin: 0 0 10px; font-size: 1.06rem; color: var(--text); }
+    .gate-card p { margin: 0 0 10px; font-size: 0.85rem; line-height: 1.5; color: var(--muted); }
     .gate-card ul { margin: 0 0 14px; padding-left: 18px; font-size: 0.82rem; line-height: 1.55; color: var(--muted); }
 
     /* Side Console Dashboard */
@@ -303,7 +347,7 @@
       position: sticky;
       top: 82px;
       height: calc(100vh - 102px);
-      background: #090d14;
+      background: #050505;
       border: 1px solid var(--border);
       border-radius: var(--radius);
       display: flex;
@@ -320,11 +364,11 @@
       gap: 8px;
     }
     .console-title { font-size: 0.86rem; font-weight: 650; display: flex; align-items: center; gap: 8px; }
-    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px rgba(56, 201, 133, 0.6); }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); box-shadow: 0 0 8px rgba(52, 211, 153, 0.6); }
     .console-filters {
       padding: 8px 12px;
       border-bottom: 1px solid var(--border);
-      background: rgba(18, 24, 38, 0.7);
+      background: #0a0a0a;
       display: flex;
       gap: 5px;
       flex-wrap: wrap;
@@ -338,7 +382,7 @@
       color: var(--muted);
       cursor: pointer;
     }
-    .chip.active { border-color: var(--accent); color: var(--accent); background: rgba(94, 160, 255, 0.14); }
+    .chip.active { border-color: #666666; color: #ffffff; background: rgba(255, 255, 255, 0.12); }
     .console-body {
       flex: 1;
       overflow-y: auto;
@@ -351,14 +395,14 @@
       gap: 4px;
     }
     .log-row { display: grid; grid-template-columns: 58px 40px minmax(0, 1fr); gap: 6px; align-items: start; word-break: break-word; }
-    .log-ts { color: #5f7194; }
+    .log-ts { color: #555555; }
     .log-lvl { font-weight: 700; font-size: 0.68rem; }
-    .log-lvl.info { color: var(--accent); }
+    .log-lvl.info { color: #a3a3a3; }
     .log-lvl.ok { color: var(--ok); }
     .log-lvl.warn { color: var(--warn); }
     .log-lvl.error { color: var(--err); }
-    .log-src { color: #7e94bc; margin-right: 4px; }
-    .log-msg { color: #d7e1f2; }
+    .log-src { color: #737373; margin-right: 4px; }
+    .log-msg { color: #e5e5e5; }
     .console-foot {
       padding: 8px 12px;
       border-top: 1px solid var(--border);
@@ -372,19 +416,19 @@
   </style>
 </head>
 <body>
-  <!-- Mandatory Confirmation Gate Before Entering the Dashboard -->
+  <!-- Confirmation Gate Before Entering the Dashboard -->
   <div id="confirm-gate" class="gate-backdrop" role="dialog" aria-modal="true" aria-labelledby="gate-title">
     <div class="gate-card">
-      <h2 id="gate-title">Live Moodle Site Confirmation Required</h2>
-      <p>Before entering the Moodle Archiver dashboard, please read and confirm:</p>
+      <h2 id="gate-title">Before You Start</h2>
+      <p>Moodle Archiver is a local backup utility for courses you already have access to.</p>
       <ul>
-        <li><strong>Intended use:</strong> This is solely a convenience tool to help students access and organize materials they are already authorized to view. It contains no Moodle data and does not bypass authentication or access controls.</li>
-        <li><strong>Live requests:</strong> <em>Probe</em>, <em>Sign In</em>, <em>Dry-Run</em>, and <em>Sync</em> send real HTTP requests that may be logged, rate-limited, or flagged by IT staff. Even a full <strong>dry-run</strong> reads activity pages.</li>
-        <li><strong>Your responsibility &amp; no liability:</strong> Any misuse, policy violation, or resulting legal, academic, disciplinary, or other damages are <strong>solely your responsibility</strong>. The repository author and contributors accept <strong>no liability</strong>.</li>
+        <li><strong>Live requests:</strong> <em>Probe</em>, <em>Sign In</em>, <em>Dry-Run</em>, and <em>Sync</em> send standard HTTP requests to your Moodle server. Use <strong>Skip known</strong> or <strong>Fast dry-run</strong> and modest concurrency (3–5) to stay gentle on the server.</li>
+        <li><strong>Local &amp; private:</strong> Runs strictly on <code>127.0.0.1</code>. Passwords stay in memory; downloaded files and settings stay on your disk.</li>
+        <li><strong>As-is (MIT):</strong> Please follow your institution's guidelines and keep your own copy of important deadlines.</li>
       </ul>
       <label class="check-label" style="margin-bottom:14px;">
         <input id="gate-ack-check" type="checkbox" />
-        I understand this tool is provided as-is, accept full responsibility for my use, and release the authors from liability.
+        Got it — open the local dashboard
       </label>
       <div class="row" style="justify-content:flex-end;">
         <button id="gate-enter-btn" class="primary" disabled>Enter Dashboard</button>
@@ -406,10 +450,18 @@
 
   <div id="shell" class="shell">
     <main>
-      <div class="notice-banner" role="alert">
-        <strong>Notice:</strong> Actions in this dashboard (<em>Probe</em>, <em>Sign In</em>, <em>Dry-Run</em>, <em>Sync</em>) send real HTTP requests to your Moodle site and may be logged or rate-limited by IT staff. Even a full dry-run reads activity pages — keep concurrency modest and follow your institution's policies.
+      <nav class="step-nav" aria-label="Quick section navigation">
+        <a href="#step-site">1. Site &amp; Auth</a>
+        <a href="#step-courses">2. Courses</a>
+        <a href="#step-settings">3. Naming &amp; Cleanup</a>
+        <a href="#step-sync">4. Sync &amp; ZIP</a>
+        <a href="#step-guide">Quick Guide</a>
+        <span class="obsidian-tip"><strong>Obsidian Recommended:</strong> Open your Output Directory as an Obsidian vault for the best index &amp; Graph View navigation.</span>
+      </nav>
+      <div class="notice-banner" role="note">
+        <strong>Tip:</strong> Connecting sends live HTTP requests to your Moodle server. Use <strong>Skip known</strong> on repeat runs and keep concurrency modest (3–5).
       </div>
-      <div class="grid-2">
+      <div id="step-site" class="grid-2">
         <!-- Step 1: Connect & Probe -->
         <section class="card">
           <h2><span><span class="step-num">1</span>Moodle Site</span></h2>
@@ -458,7 +510,7 @@
       </div>
 
       <!-- Step 3: Course Picker -->
-      <section class="card">
+      <section id="step-courses" class="card">
         <h2>
           <span><span class="step-num">3</span>Courses</span>
           <span class="row">
@@ -472,7 +524,7 @@
       </section>
 
       <!-- Step 4: Layered Download & Naming Settings -->
-      <section class="card">
+      <section id="step-settings" class="card">
         <h2>
           <span><span class="step-num">4</span>Download &amp; Layered Naming Settings</span>
           <button id="reset-naming-btn" class="ghost" title="Reset all naming rules and content filters back to their defaults">Reset Defaults</button>
@@ -537,12 +589,32 @@
 
             <label style="margin-top:14px;">Content to Include</label>
             <div id="filter-grid" class="check-grid"></div>
+
+            <label style="margin-top:14px;">Content &amp; Duplicate Cleanup <span class="tip" tabindex="0" data-tip="Optional cleanups for common Moodle instructor quirks. Only read-only duplicate badges are enabled by default; all other options are opt-in and auto-saved.">?</span></label>
+            <div style="display:grid;gap:2px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:#050505;">
+              <label class="check-label" title="100% safe, read-only: adds a note like '(same file as 05 Week 03)' in section indexes when byte-identical copies exist within the same course. Deletes nothing."><input id="cleanup-mark-duplicates" type="checkbox" checked /> Mark duplicate files in indexes (read-only)</label>
+              <label class="check-label" title="Cleans non-breaking spaces (NBSP), trailing blank-line spaces, loose '-   ' bullets, and escaped '**1\. ' dots in exported Markdown while keeping code blocks and 2-space hard line breaks intact."><input id="cleanup-markdown-body" type="checkbox" /> Clean Markdown formatting (NBSP, blank spaces, lists)</label>
+              <label class="check-label" title="Replaces underscores with spaces in generated # Headings (e.g. '# Week 02_Python_for_Creatives'). Skips code/data filenames and inline backticks."><input id="cleanup-heading-underscores" type="checkbox" /> Clean underscores in <code># Headings</code></label>
+              <label class="check-label" title="Inserts missing spaces after explicit academic prefixes like 'Week 01What' -> 'Week 01 What'. Never splits camelCase identifiers like iPhone or useState."><input id="cleanup-glued-prefixes" type="checkbox" /> Space glued prefixes (<code>Week 01What</code> → <code>Week 01 What</code>)</label>
+              <label class="check-label" title="Within each course, keeps only the earliest-section copy of byte-identical non-code files (PDFs, slides, docs) and links later section indexes to it. Protects .ipynb/.py/.csv/.json/.zip so notebooks never break."><input id="cleanup-dedupe-files" type="checkbox" /> Deduplicate identical non-code files (keep earliest section)</label>
+              <label class="check-label" title="Within the same section, suppresses a Label note when it duplicates a Forum post (>=90% word match, >=120 chars, and no unique extra links or embedded files)."><input id="cleanup-dedupe-labels" type="checkbox" /> Deduplicate Label/Forum copies (same section)</label>
+              <div class="row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+                <button id="cleanup-local-preview-btn" class="ghost" title="Preview what offline formatting &amp; cleanup would change on your existing Output Directory (0 Moodle requests, modifies nothing)">Preview Local Format &amp; Cleanup</button>
+                <button id="cleanup-local-btn" title="Apply the selected filename formatting &amp; cleanup options directly to already-archived files in Output Directory (100% offline, 0 Moodle requests)">Format &amp; Clean Local Files (Offline)</button>
+              </div>
+              <div id="cleanup-local-msg" class="msg" style="margin-top:4px;"></div>
+            </div>
+            <div id="cleanup-risk-warning" class="cleanup-warn hidden" role="alert">
+              <strong>Warning — risk of formatting changes or information loss:</strong>
+              <span> The enabled cleanup options alter or omit content compared to raw Moodle output. What will be formatted:</span>
+              <ul id="cleanup-risk-list"></ul>
+            </div>
           </div>
         </div>
       </section>
 
       <!-- Step 5: Dry-Run Preview & Sync -->
-      <section class="card">
+      <section id="step-sync" class="card">
         <h2>
           <span><span class="step-num">5</span>Dry-Run Preview &amp; Sync</span>
           <span class="row">
@@ -550,12 +622,19 @@
               <option value="url">Links as .url</option>
               <option value="html">Links as .html</option>
             </select>
-            <input id="concurrency" type="number" min="1" max="24" value="5" title="Parallel file downloads (1–24). Keep at 3–5 to stay polite and avoid rate limits." style="width:68px;padding:6px 8px;" />
+            <input id="concurrency" type="number" min="1" max="24" value="5" title="Parallel file downloads (1–24). Keep at 3–5 to stay polite and avoid rate limits." style="width:64px;padding:6px 8px;" />
+            <label class="check-label" style="margin:0;gap:5px;" title="Optional per-file download size limit in MiB (0 = unlimited). Files larger than this limit (e.g. large lecture videos) are cleanly skipped instead of downloaded.">
+              <span style="font-size:0.75rem;color:var(--muted);">Max MB</span>
+              <input id="max-file-mb" type="number" min="0" max="10240" step="1" value="0" style="width:68px;padding:6px 8px;" />
+            </label>
             <label class="check-label" style="margin:0;" title="Also save standalone .html copies alongside .md exports for pages, books, and forums (keeps rich editor styling/tables/embeds).">
               <input id="html-snapshots" type="checkbox" /> HTML snapshots
             </label>
             <label class="check-label" style="margin:0;" title="Skip expanding individual activity pages during dry-run (only ~2 requests per course).">
               <input id="fast-dry-run" type="checkbox" /> Fast dry-run
+            </label>
+            <label class="check-label" style="margin:0;" title="Skip re-scanning static folders, pages, books, and links already archived on disk (cuts incremental HTTP requests by ~50–75% while still checking assignments, forums, and new items).">
+              <input id="skip-known" type="checkbox" /> Skip known
             </label>
             <label class="check-label" style="margin:0;" title="Re-download items even if already recorded in .moodle-archiver-manifest.json or _audit.json.">
               <input id="force-sync" type="checkbox" /> Force
@@ -565,6 +644,16 @@
             <button id="cancel-btn" class="danger hidden" title="Abort the active sync safely (partial .part files are cleaned up)">Cancel</button>
           </span>
         </h2>
+
+        <div class="row" style="margin-bottom:12px;padding:10px 12px;border:1px solid var(--border);border-radius:9px;background:#050505;">
+          <span style="font-size:0.78rem;color:var(--muted);font-weight:600;">ZIP Export</span>
+          <input id="zip-name" type="text" value="Moodle-Archive-{date}" placeholder="Moodle-Archive-{date}" style="width:230px;padding:6px 10px;font-size:0.8rem;" title="ZIP filename schema. Tokens: {name}, {course}, {date} (YYYY-MM-DD), {datetime}. Plain labels automatically append -{date}." />
+          <label class="check-label" style="margin:0;" title="Share-safe mode: strips your grades, submission status/dates, Graded Feedback.md, Feedback/ files, and quiz attempts from the ZIP while keeping all course materials and assignment deadlines. Your local files stay untouched.">
+            <input id="zip-exclude-personal" type="checkbox" /> Exclude personal progress (keep deadlines)
+          </label>
+          <span class="grow"></span>
+          <button id="export-zip-btn" title="Package all archived course contents in Output Directory as a clean .zip file (excludes _audit.json, manifests, caches, settings, and .obsidian)">Export ZIP</button>
+        </div>
 
         <div id="stats-grid" class="stats hidden">
           <div class="stat"><div class="val" id="stat-total">0</div><div class="lbl">Total Items</div></div>
@@ -601,15 +690,17 @@
       </section>
 
       <!-- Collapsible In-GUI Quick Guide (keeps terminal clean) -->
-      <details class="guide-box">
+      <details id="step-guide" class="guide-box">
         <summary>Quick Guide &amp; Output Reference (click to expand)</summary>
         <div class="guide-grid">
           <div class="guide-col">
-            <h3>Generated Structure</h3>
+            <h3>Recommended: Open in Obsidian</h3>
             <ul>
-              <li><code>&lt;Folder&gt; Index.md</code> at root, course, section &amp; subsection (summary at top, <code>---</code> ruler, outline below; standard GFM links only — zero wikilinks).</li>
-              <li><code>_audit.json</code> inside each course maps keys → local files for incremental re-syncs.</li>
-              <li>Assignments split into <code>_Assessment Instructions.md</code> (with deadlines) and <code>_Graded Feedback.md</code> (submitted status, grade, feedback).</li>
+              <li><strong>Highly recommended:</strong> Open your Output Directory (<code>courses/</code>) as a vault in <strong>Obsidian</strong> (<em>Open folder as vault</em>) for instant sidebar browsing, clickable deadline tables, and Graph View.</li>
+              <li><code>&lt;Folder&gt; Index.md</code> at root, course, section &amp; subsection uses standard GFM links only (zero wikilinks), so it also works in VS Code and GitHub.</li>
+              <li>Assignments split into <code>Assessment Instructions.md</code> (with deadlines) and <code>Graded Feedback.md</code> (status, grade, feedback).</li>
+              <li><strong>Clean Existing Files (Offline)</strong> applies cleanup settings directly to already-archived local files with 0 Moodle requests.</li>
+              <li><strong>Export ZIP</strong> packages all archived contents cleanly without <code>_audit.json</code> or internal tool files.</li>
             </ul>
           </div>
           <div class="guide-col">
@@ -736,6 +827,60 @@
       return data;
     }
 
+    function readCleanupForm() {
+      return {
+        markDuplicates: $('cleanup-mark-duplicates').checked,
+        cleanMarkdownBody: $('cleanup-markdown-body').checked,
+        cleanHeadingUnderscores: $('cleanup-heading-underscores').checked,
+        cleanGluedPrefixes: $('cleanup-glued-prefixes').checked,
+        dedupeFiles: $('cleanup-dedupe-files').checked,
+        dedupeSectionLabels: $('cleanup-dedupe-labels').checked,
+      };
+    }
+
+    function updateCleanupRiskWarning() {
+      const c = readCleanupForm();
+      const n = readNamingForm();
+      const items = [];
+      if (n.cleanHumanNoise) {
+        items.push('Filenames & folders: strips "Copy of", "(1)", "_copy" tags and replaces colons/underscores on documents and folders (protects snake_case on .ipynb/.py/.csv/.json/.zip).');
+      }
+      if (c.cleanMarkdownBody) {
+        items.push('Markdown body: NBSP, trailing blank-line spaces, loose "-   " lists, and escaped "**1\\\\. " dots in .md files (code blocks & 2-space line breaks stay intact).');
+      }
+      if (c.cleanHeadingUnderscores) {
+        items.push('# Headings: underscores replaced with spaces (skips code/data filenames & backticks, but may alter intentional snake_case headings).');
+      }
+      if (c.cleanGluedPrefixes) {
+        items.push('Glued prefixes: folders, files & headings like "Week 01What" renamed to "Week 01 What".');
+      }
+      if (c.dedupeFiles) {
+        items.push('Duplicate non-code files: later-section copies of identical PDFs/slides/docs are deleted and linked to the earliest section (later week folders will not be self-contained if moved alone; .ipynb/.py/.csv/.json/.zip stay protected).');
+      }
+      if (c.dedupeSectionLabels) {
+        items.push('Label/Forum copies: same-section Label notes matching a Forum post (>=90% overlap) are omitted — minor wording edits in the Label will not be kept separately.');
+      }
+      const box = $('cleanup-risk-warning');
+      const list = $('cleanup-risk-list');
+      list.innerHTML = '';
+      for (const text of items) {
+        const li = document.createElement('li');
+        li.textContent = text;
+        list.appendChild(li);
+      }
+      box.classList.toggle('hidden', items.length === 0);
+    }
+
+    function applyCleanupForm(c) {
+      $('cleanup-mark-duplicates').checked = c.markDuplicates !== false;
+      $('cleanup-markdown-body').checked = Boolean(c.cleanMarkdownBody);
+      $('cleanup-heading-underscores').checked = Boolean(c.cleanHeadingUnderscores);
+      $('cleanup-glued-prefixes').checked = Boolean(c.cleanGluedPrefixes);
+      $('cleanup-dedupe-files').checked = Boolean(c.dedupeFiles);
+      $('cleanup-dedupe-labels').checked = Boolean(c.dedupeSectionLabels);
+      updateCleanupRiskWarning();
+    }
+
     function readNamingForm() {
       return {
         fileNameSource: $('name-source').value,
@@ -810,12 +955,24 @@
     let previewTimer = null;
     function refreshNamingPreview() {
       $('custom-course-wrap').classList.toggle('hidden', $('course-label-mode').value !== 'custom');
+      updateCleanupRiskWarning();
       clearTimeout(previewTimer);
       previewTimer = setTimeout(async () => {
         try {
           const data = await api('/api/naming/preview', {
             method: 'POST',
-            body: JSON.stringify({ naming: readNamingForm(), filters: readFiltersForm() }),
+            body: JSON.stringify({
+              naming: readNamingForm(),
+              filters: readFiltersForm(),
+              cleanup: readCleanupForm(),
+              linkFormat: $('link-format').value,
+              includeHtmlSnapshots: $('html-snapshots').checked,
+              concurrency: Math.max(1, Math.min(24, Number($('concurrency').value) || 5)),
+              maxFileSizeMb: Math.max(0, Number($('max-file-mb').value) || 0),
+              skipKnownModules: $('skip-known').checked,
+              zipNameTemplate: $('zip-name').value,
+              zipExcludePersonal: $('zip-exclude-personal').checked,
+            }),
           });
           renderNamingPreview(data.preview);
         } catch {
@@ -824,11 +981,39 @@
       }, 90);
     }
 
-    ['name-source', 'index-folders', 'index-files', 'index-pad', 'prefix-course', 'course-label-mode', 'custom-course-label', 'separator', 'custom-template', 'clean-human-noise']
+    ['name-source', 'index-folders', 'index-files', 'index-pad', 'prefix-course', 'course-label-mode', 'custom-course-label', 'separator', 'custom-template', 'clean-human-noise', 'cleanup-mark-duplicates', 'cleanup-markdown-body', 'cleanup-heading-underscores', 'cleanup-glued-prefixes', 'cleanup-dedupe-files', 'cleanup-dedupe-labels', 'link-format', 'html-snapshots', 'concurrency', 'max-file-mb', 'skip-known', 'zip-name', 'zip-exclude-personal']
       .forEach((id) => {
         $(id).addEventListener('input', refreshNamingPreview);
         $(id).addEventListener('change', refreshNamingPreview);
       });
+
+    async function runOfflineCleanup(dryRun) {
+      const msg = $('cleanup-local-msg');
+      msg.textContent = dryRun ? 'Previewing local formatting & cleanup (0 Moodle requests)…' : 'Formatting & cleaning existing local files (0 Moodle requests)…';
+      msg.className = 'msg';
+      try {
+        const res = await api('/api/archive/cleanup', {
+          method: 'POST',
+          body: JSON.stringify({
+            outDir: $('out-dir').value,
+            naming: readNamingForm(),
+            cleanup: readCleanupForm(),
+            dryRun,
+          }),
+        });
+        const prefix = dryRun ? 'Preview' : 'Done';
+        const dupInfo = res.duplicateGroups && res.duplicateGroups.length > 0
+          ? ` · ${res.duplicateGroups.length} duplicate group(s) — see Console for kept files`
+          : '';
+        msg.textContent = `${prefix}: ${res.markdownCleaned} Markdown cleaned, ${res.renamed} renamed, ${res.deduplicated} deduplicated (${fmtBytes(res.bytesSaved)})${dupInfo}.`;
+        msg.className = 'msg ok';
+      } catch (e) {
+        msg.textContent = 'Offline cleanup failed: ' + e.message;
+        msg.className = 'msg err';
+      }
+    }
+    $('cleanup-local-preview-btn').addEventListener('click', () => runOfflineCleanup(true));
+    $('cleanup-local-btn').addEventListener('click', () => runOfflineCleanup(false));
 
     $('reset-naming-btn').addEventListener('click', () => {
       applyNamingForm({
@@ -842,6 +1027,14 @@
         separator: ' - ',
         customTemplate: '',
         cleanHumanNoise: false,
+      });
+      applyCleanupForm({
+        markDuplicates: true,
+        cleanMarkdownBody: false,
+        cleanHeadingUnderscores: false,
+        cleanGluedPrefixes: false,
+        dedupeFiles: false,
+        dedupeSectionLabels: false,
       });
       const allOn = {};
       for (const [k] of FILTER_LABELS) allOn[k] = true;
@@ -1146,10 +1339,12 @@
             courseIds,
             outDir: $('out-dir').value,
             expandActivities: !$('fast-dry-run').checked,
+            skipKnownModules: $('skip-known').checked,
             linkFormat: $('link-format').value,
             includeHtmlSnapshots: $('html-snapshots').checked,
             naming: readNamingForm(),
             filters: readFiltersForm(),
+            cleanup: readCleanupForm(),
           }),
         });
         const reports = data.summary.courses || [];
@@ -1170,7 +1365,9 @@
         $('preview-controls').classList.toggle('hidden', previewItems.length === 0);
         $('preview-wrap').classList.toggle('hidden', previewItems.length === 0);
         renderPreviewTable();
-        $('progress-label').textContent = `Dry-run complete: ${total} items ready.`;
+        const mig = reports.reduce((s, r) => s + (r.migratedItems || 0), 0);
+        const fmtHint = mig > 0 ? ` (${mig} existing file(s) will upgrade/rename locally)` : '';
+        $('progress-label').textContent = `Dry-run complete: ${total} items ready${fmtHint}.`;
       } catch (e) {
         $('progress-label').textContent = 'Dry-run failed: ' + e.message;
       }
@@ -1189,17 +1386,28 @@
             courseIds,
             outDir: $('out-dir').value,
             concurrency: Math.max(1, Math.min(24, Number($('concurrency').value) || 5)),
+            maxFileSizeMb: Math.max(0, Number($('max-file-mb').value) || 0),
             force: $('force-sync').checked,
+            skipKnownModules: $('skip-known').checked,
             linkFormat: $('link-format').value,
             includeHtmlSnapshots: $('html-snapshots').checked,
             naming: readNamingForm(),
             filters: readFiltersForm(),
+            cleanup: readCleanupForm(),
             selectedKeys: previewItems.length > 0 ? Array.from(selectedKeys) : undefined,
           }),
         });
         $('progress-fill').style.width = '100%';
+        const newFiles = Math.max(0, (res.downloaded || 0) - (res.updated || 0));
+        const extra = [
+          res.updated ? `${res.updated} updated` : '',
+          res.migrated ? `${res.migrated} upgraded/renamed` : '',
+          res.purged ? `${res.purged} purged` : '',
+          res.deduplicated ? `${res.deduplicated} deduplicated` : '',
+          res.skippedLarge ? `${res.skippedLarge} over size cap` : '',
+        ].filter(Boolean).join(', ');
         $('progress-label').textContent =
-          `Done: ${res.downloaded} downloaded, ${res.skipped} skipped, ${res.failed} failed (${fmtBytes(res.bytesWritten)}).`;
+          `Done: ${newFiles} new${extra ? `, ${extra}` : ''}, ${res.skipped} skipped, ${res.failed} failed (${fmtBytes(res.bytesWritten)}).`;
       } catch (e) {
         $('progress-label').textContent = 'Sync failed: ' + e.message;
       } finally {
@@ -1209,6 +1417,44 @@
     });
 
     $('cancel-btn').addEventListener('click', () => api('/api/sync/cancel', { method: 'POST' }));
+
+    $('export-zip-btn').addEventListener('click', async () => {
+      const btn = $('export-zip-btn');
+      btn.disabled = true;
+      $('progress-label').textContent = 'Packaging clean ZIP archive (excluding audit metadata)…';
+      try {
+        const res = await fetch('/api/archive/zip', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            outDir: $('out-dir').value,
+            zipName: $('zip-name').value,
+            excludePersonal: $('zip-exclude-personal').checked,
+          }),
+        });
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({ error: 'HTTP ' + res.status }));
+          throw new Error(err.error || 'ZIP export failed');
+        }
+        const blob = await res.blob();
+        const disp = res.headers.get('content-disposition') || '';
+        const match = disp.match(/filename="([^"]+)"/i);
+        const filename = (match && match[1]) || 'moodle-archive.zip';
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        $('progress-label').textContent = `Exported ${filename} (${fmtBytes(blob.size)}, audit metadata excluded).`;
+      } catch (e) {
+        $('progress-label').textContent = 'ZIP export failed: ' + e.message;
+      } finally {
+        btn.disabled = false;
+      }
+    });
 
     let currentProbe = null;
     let currentStats = { get: 0, post: 0, total: 0 };
@@ -1250,7 +1496,14 @@
       const d = JSON.parse(ev.data);
       const pct = d.total ? Math.round((d.completed / d.total) * 100) : 0;
       $('progress-fill').style.width = pct + '%';
-      $('progress-label').textContent = `[${d.completed}/${d.total}] ${d.phase} — ${d.title || ''} (${fmtBytes(d.bytesWritten)})`;
+      const counters = [
+        `${d.newCount || 0} new`,
+        `${d.updatedCount || 0} updated`,
+        d.migratedCount ? `${d.migratedCount} upgraded` : '',
+        `${d.skippedCount || 0} skipped`,
+        d.failedCount ? `${d.failedCount} failed` : '',
+      ].filter(Boolean).join(' · ');
+      $('progress-label').textContent = `[${d.completed}/${d.total}] ${counters} — ${d.title || d.phase} (${fmtBytes(d.bytesWritten)})`;
     });
     evSource.onerror = () => { $('sse-dot').style.background = 'var(--warn)'; };
 
@@ -1286,6 +1539,14 @@
         updateRequestPill(status.requestStats, null, status.rollingStats, status.requestWindowDays);
       }
       if (status.naming) applyNamingForm(status.naming);
+      if (status.cleanup) applyCleanupForm(status.cleanup);
+      if (status.linkFormat) $('link-format').value = status.linkFormat;
+      if (typeof status.includeHtmlSnapshots === 'boolean') $('html-snapshots').checked = status.includeHtmlSnapshots;
+      if (typeof status.concurrency === 'number') $('concurrency').value = String(status.concurrency);
+      if (typeof status.maxFileSizeMb === 'number') $('max-file-mb').value = String(status.maxFileSizeMb);
+      if (typeof status.skipKnownModules === 'boolean') $('skip-known').checked = status.skipKnownModules;
+      if (status.zipNameTemplate) $('zip-name').value = status.zipNameTemplate;
+      if (typeof status.zipExcludePersonal === 'boolean') $('zip-exclude-personal').checked = status.zipExcludePersonal;
       renderFilterGrid(status.filters || {});
       renderNamingPreview(status.namingPreview || []);
       logs = logData.logs || [];

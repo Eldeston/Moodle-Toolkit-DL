@@ -99,7 +99,8 @@ function sanitizeValue(value: unknown, depth = 0): unknown {
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = SECRET_KEY_RE.test(k) && typeof v !== 'boolean' && typeof v !== 'number' ? 'REDACTED' : sanitizeValue(v, depth + 1);
+      const isSafeCookieMeta = k === 'cookieNames';
+      out[k] = !isSafeCookieMeta && SECRET_KEY_RE.test(k) && typeof v !== 'boolean' && typeof v !== 'number' ? 'REDACTED' : sanitizeValue(v, depth + 1);
     }
     return out;
   }

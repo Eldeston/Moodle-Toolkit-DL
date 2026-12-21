@@ -1,13 +1,129 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {
+  DEFAULT_CLEANUP_SETTINGS,
+  DEFAULT_CONTENT_FILTERS,
+  DEFAULT_NAMING_SETTINGS,
+  resolveCleanupSettings,
+  resolveContentFilters,
+  resolveNamingSettings,
+} from './naming.js';
 import { isSafeRelativePath } from './paths.js';
-import type { ArchiveManifest, ManifestEntry, NamingSettings, SiteProbe } from './types.js';
+import type { ArchiveManifest, CleanupSettings, ContentFilters, ManifestEntry, NamingSettings, SiteProbe } from './types.js';
 
 export const MANIFEST_FILENAME = '.moodle-archiver-manifest.json';
 export const SITE_CACHE_FILENAME = '.moodle-archiver-site-cache.json';
 export const REQUEST_HISTORY_FILENAME = '.moodle-archiver-requests.json';
+export const SETTINGS_FILENAME = '.moodle-archiver-settings.json';
 export const COURSE_AUDIT_FILENAME = '_audit.json';
 export const DEFAULT_REQUEST_WINDOW_DAYS = 7;
+
+/**
+ * Non-secret persistent user customization preferences (auto-saved in `<outDir>/.moodle-archiver-settings.json`).
+ * Never stores credentials, cookies, passwords, or URLs.
+ */
+export interface SavedPreferences {
+  version: 1;
+  updatedAt: string;
+  naming: NamingSettings;
+  filters: ContentFilters;
+  cleanup: CleanupSettings;
+  linkFormat: 'url' | 'html';
+  includeHtmlSnapshots: boolean;
+  concurrency: number;
+  /** Optional per-file download size cap in MiB (0 = unlimited). */
+  maxFileSizeMb: number;
+  skipKnownModules: boolean;
+  zipNameTemplate?: string;
+  zipExcludePersonal?: boolean;
+}
+
+/**
+ * Deterministic fingerprint of output-format settings (naming + linkFormat + path-affecting cleanup)
+ * so the archiver can detect when a user changed format rules and upgrade/rename cleanly.
+ */
+export function computeFormatSignature(
+  naming: Partial<NamingSettings> | undefined,
+  linkFormat: 'url' | 'html' = 'url',
+  cleanup?: Partial<CleanupSettings>,
+): string {
+  const resolved = resolveNamingSettings(naming);
+  const resolvedCleanup = resolveCleanupSettings(cleanup);
+  const payloadObj: Record<string, unknown> = {
+    fileNameSource: resolved.fileNameSource,
+    indexFolders: resolved.indexFolders,
+    indexFiles: resolved.indexFiles,
+    indexPadWidth: resolved.indexPadWidth,
+    prefixWithCourse: resolved.prefixWithCourse,
+    courseLabelMode: resolved.courseLabelMode,
+    customCourseLabel: resolved.customCourseLabel,
+    separator: resolved.separator,
+    customTemplate: resolved.customTemplate,
+    cleanHumanNoise: resolved.cleanHumanNoise,
+    linkFormat,
+  };
+  if (resolvedCleanup.cleanGluedPrefixes) {
+    payloadObj.cleanGluedPrefixes = true;
+  }
+  const payload = JSON.stringify(payloadObj);
+  return crypto.createHash('sha1').update(payload).digest('hex').slice(0, 16);
+}
+
+export async function loadSavedPreferences(outDir: string): Promise<SavedPreferences | null> {
+  try {
+    const raw = await fs.readFile(path.join(outDir, SETTINGS_FILENAME), 'utf8');
+    const parsed = JSON.parse(raw) as Partial<SavedPreferences>;
+    if (!parsed || parsed.version !== 1) return null;
+    const conc = Number(parsed.concurrency);
+    const maxMb = Number(parsed.maxFileSizeMb);
+    return {
+      version: 1,
+      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
+      naming: resolveNamingSettings({ ...DEFAULT_NAMING_SETTINGS, ...(parsed.naming ?? {}) }),
+      filters: resolveContentFilters({ ...DEFAULT_CONTENT_FILTERS, ...(parsed.filters ?? {}) }),
+      cleanup: resolveCleanupSettings({ ...DEFAULT_CLEANUP_SETTINGS, ...(parsed.cleanup ?? {}) }),
+      linkFormat: parsed.linkFormat === 'html' ? 'html' : 'url',
+      includeHtmlSnapshots: Boolean(parsed.includeHtmlSnapshots),
+      concurrency: Number.isFinite(conc) && conc >= 1 ? Math.min(24, Math.floor(conc)) : 5,
+      maxFileSizeMb: Number.isFinite(maxMb) && maxMb > 0 ? Math.min(10_240, Math.round(maxMb * 10) / 10) : 0,
+      skipKnownModules: Boolean(parsed.skipKnownModules),
+      zipNameTemplate: typeof parsed.zipNameTemplate === 'string' && parsed.zipNameTemplate.trim() ? parsed.zipNameTemplate.trim() : undefined,
+      zipExcludePersonal: Boolean(parsed.zipExcludePersonal),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function savePreferences(
+  outDir: string,
+  input: Partial<Omit<SavedPreferences, 'version' | 'updatedAt'>>,
+): Promise<SavedPreferences> {
+  const existing = await loadSavedPreferences(outDir);
+  const conc = Number(input.concurrency ?? existing?.concurrency ?? 5);
+  const maxMb = Number(input.maxFileSizeMb ?? existing?.maxFileSizeMb ?? 0);
+  const next: SavedPreferences = {
+    version: 1,
+    updatedAt: new Date().toISOString(),
+    naming: resolveNamingSettings({ ...(existing?.naming ?? DEFAULT_NAMING_SETTINGS), ...(input.naming ?? {}) }),
+    filters: resolveContentFilters({ ...(existing?.filters ?? DEFAULT_CONTENT_FILTERS), ...(input.filters ?? {}) }),
+    cleanup: resolveCleanupSettings({ ...(existing?.cleanup ?? DEFAULT_CLEANUP_SETTINGS), ...(input.cleanup ?? {}) }),
+    linkFormat: input.linkFormat ?? existing?.linkFormat ?? 'url',
+    includeHtmlSnapshots: input.includeHtmlSnapshots ?? existing?.includeHtmlSnapshots ?? false,
+    concurrency: Number.isFinite(conc) && conc >= 1 ? Math.min(24, Math.floor(conc)) : 5,
+    maxFileSizeMb: Number.isFinite(maxMb) && maxMb > 0 ? Math.min(10_240, Math.round(maxMb * 10) / 10) : 0,
+    skipKnownModules: input.skipKnownModules ?? existing?.skipKnownModules ?? false,
+    zipNameTemplate: input.zipNameTemplate !== undefined ? input.zipNameTemplate.trim() || undefined : existing?.zipNameTemplate,
+    zipExcludePersonal: input.zipExcludePersonal ?? existing?.zipExcludePersonal ?? false,
+  };
+  await fs.mkdir(outDir, { recursive: true });
+  const targetPath = path.join(outDir, SETTINGS_FILENAME);
+  const tmpPath = `${targetPath}.tmp`;
+  await fs.writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
+  await fs.rename(tmpPath, targetPath);
+  return next;
+}
 
 export interface DailyRequestBucket {
   get: number;
@@ -162,9 +278,13 @@ export interface CourseAuditEntry {
   sourceUrl?: string;
   /** Path relative to the course directory. */
   localPath: string;
+  /** Original server filename when known (used for local format upgrades without re-downloading). */
+  originalFilename?: string;
   status: 'downloaded' | 'skipped' | 'failed';
   sizeBytes: number;
   contentHash?: string;
+  fileSha1?: string;
+  duplicateOf?: string;
   etag?: string;
   lastModified?: string;
   error?: string;
@@ -180,6 +300,8 @@ export interface CourseAuditFile {
   source: 'ajax' | 'dom';
   updatedAt: string;
   naming: NamingSettings;
+  linkFormat?: 'url' | 'html';
+  formatSignature?: string;
   counts: {
     total: number;
     downloaded: number;
@@ -244,7 +366,12 @@ function filterSafeManifestEntries(entries: Record<string, ManifestEntry>): Reco
   const safe: Record<string, ManifestEntry> = {};
   for (const [key, entry] of Object.entries(entries)) {
     if (entry && typeof entry === 'object' && isSafeRelativePath(entry.relativePath)) {
-      safe[key] = entry;
+      if (entry.duplicateOf && !isSafeRelativePath(entry.duplicateOf)) {
+        const { duplicateOf: _drop, ...cleaned } = entry;
+        safe[key] = cleaned;
+      } else {
+        safe[key] = entry;
+      }
     }
   }
   return safe;
@@ -260,6 +387,7 @@ export async function loadManifest(outDir: string, baseUrl: string): Promise<Arc
         version: 1,
         baseUrl: parsed.baseUrl || baseUrl,
         updatedAt: parsed.updatedAt || new Date().toISOString(),
+        formatSignature: typeof parsed.formatSignature === 'string' ? parsed.formatSignature : undefined,
         entries: filterSafeManifestEntries(parsed.entries),
       };
     }

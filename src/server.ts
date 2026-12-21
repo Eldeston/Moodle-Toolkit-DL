@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { cleanExistingArchive } from './cleanup.js';
 import { MoodleClient, normalizeBaseUrl, type RequestStats } from './client.js';
 import { CookieJar } from './cookies.js';
 import { syncCourses } from './downloader.js';
@@ -20,19 +22,25 @@ import {
   addRequestHistoryDelta,
   loadManifest,
   loadRequestHistory,
+  loadSavedPreferences,
   loadSiteProbeCache,
+  savePreferences,
   saveSiteProbeCache,
 } from './manifest.js';
 import {
+  DEFAULT_CLEANUP_SETTINGS,
   DEFAULT_CONTENT_FILTERS,
   DEFAULT_NAMING_SETTINGS,
   buildNamingPreview,
+  resolveCleanupSettings,
   resolveContentFilters,
   resolveNamingSettings,
 } from './naming.js';
 import { isPathInside } from './paths.js';
 import { scanCourse } from './scanner.js';
+import { DEFAULT_ZIP_NAME_TEMPLATE, formatZipFilename, streamCleanZipArchive } from './zip.js';
 import type {
+  CleanupSettings,
   ContentFilters,
   CourseScanResult,
   CourseSummary,
@@ -75,6 +83,8 @@ interface ServerState {
   userHint?: string;
   courses: CourseSummary[];
   lastScans: CourseScanResult[];
+  lastScansExpanded: boolean;
+  lastScansSignature: string;
   lastSummary: SyncSummary | null;
   syncing: boolean;
   abortController: AbortController | null;
@@ -82,6 +92,14 @@ interface ServerState {
   logs: ConsoleLogEntry[];
   naming: NamingSettings;
   filters: ContentFilters;
+  cleanup: CleanupSettings;
+  linkFormat: 'url' | 'html';
+  includeHtmlSnapshots: boolean;
+  concurrency: number;
+  maxFileSizeMb: number;
+  skipKnownModules: boolean;
+  zipNameTemplate: string;
+  zipExcludePersonal: boolean;
   requestStats: RequestStats;
   rollingStats: RequestStats;
   pendingDelta: RequestStats;
@@ -92,6 +110,22 @@ interface ServerState {
 
 const MAX_BODY_BYTES = 1_048_576; // 1 MiB
 const MAX_LOGS = 400;
+
+function computeScanSignature(state: Pick<ServerState, 'naming' | 'filters' | 'cleanup' | 'linkFormat' | 'includeHtmlSnapshots'>): string {
+  return crypto
+    .createHash('sha1')
+    .update(
+      JSON.stringify({
+        naming: state.naming,
+        filters: state.filters,
+        cleanup: state.cleanup,
+        linkFormat: state.linkFormat,
+        includeHtmlSnapshots: state.includeHtmlSnapshots,
+      }),
+    )
+    .digest('hex')
+    .slice(0, 16);
+}
 
 /**
  * Loopback request guard (anti-CSRF / anti-DNS-rebinding).
@@ -250,6 +284,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       : NOOP_LOGGER);
 
   const initialHistory = await loadRequestHistory(initialOutDir, DEFAULT_REQUEST_WINDOW_DAYS);
+  const savedPrefs = await loadSavedPreferences(initialOutDir);
 
   const state: ServerState = {
     baseUrl: initialUrl,
@@ -259,13 +294,23 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
     authenticated: false,
     courses: [],
     lastScans: [],
+    lastScansExpanded: false,
+    lastScansSignature: '',
     lastSummary: null,
     syncing: false,
     abortController: null,
     sseClients: new Set(),
     logs: [],
-    naming: { ...DEFAULT_NAMING_SETTINGS },
-    filters: { ...DEFAULT_CONTENT_FILTERS },
+    naming: savedPrefs?.naming ?? { ...DEFAULT_NAMING_SETTINGS },
+    filters: savedPrefs?.filters ?? { ...DEFAULT_CONTENT_FILTERS },
+    cleanup: savedPrefs?.cleanup ?? { ...DEFAULT_CLEANUP_SETTINGS },
+    linkFormat: savedPrefs?.linkFormat ?? envCfg.linkFormat ?? 'url',
+    includeHtmlSnapshots: savedPrefs?.includeHtmlSnapshots ?? Boolean(envCfg.includeHtmlSnapshots),
+    concurrency: savedPrefs?.concurrency ?? envCfg.concurrency ?? 5,
+    maxFileSizeMb: savedPrefs?.maxFileSizeMb ?? 0,
+    skipKnownModules: savedPrefs?.skipKnownModules ?? false,
+    zipNameTemplate: savedPrefs?.zipNameTemplate ?? DEFAULT_ZIP_NAME_TEMPLATE,
+    zipExcludePersonal: savedPrefs?.zipExcludePersonal ?? false,
     requestStats: { get: 0, post: 0, total: 0 },
     rollingStats: { ...initialHistory.rollingTotal },
     pendingDelta: { get: 0, post: 0, total: 0 },
@@ -301,6 +346,29 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       `Loaded cached site info: ${state.probe.siteName} (Moodle ${state.probe.moodleVersion ?? 'unknown'}, Mobile API: ${state.probe.enableMobileWebService ? 'enabled' : 'disabled'}).`,
     );
   }
+
+  if (savedPrefs) {
+    pushLog(state, 'info', 'settings', `Restored auto-saved customization preferences from ${initialOutDir}.`);
+  }
+
+  const persistCurrentPreferences = async (): Promise<void> => {
+    try {
+      await savePreferences(state.outDir, {
+        naming: state.naming,
+        filters: state.filters,
+        cleanup: state.cleanup,
+        linkFormat: state.linkFormat,
+        includeHtmlSnapshots: state.includeHtmlSnapshots,
+        concurrency: state.concurrency,
+        maxFileSizeMb: state.maxFileSizeMb,
+        skipKnownModules: state.skipKnownModules,
+        zipNameTemplate: state.zipNameTemplate,
+        zipExcludePersonal: state.zipExcludePersonal,
+      });
+    } catch {
+      // Non-fatal: keep in-memory state working even if outDir is temporarily unwritable.
+    }
+  };
 
   const createTrackedClient = (baseUrl: string, cookieJar?: CookieJar): MoodleClient => {
     const client = new MoodleClient({
@@ -413,7 +481,15 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           envAuthType: authHint.hasCookies ? 'cookies' : authHint.hasPasswordCreds ? 'password' : null,
           naming: state.naming,
           filters: state.filters,
-          namingPreview: buildNamingPreview(state.naming),
+          cleanup: state.cleanup,
+          linkFormat: state.linkFormat,
+          includeHtmlSnapshots: state.includeHtmlSnapshots,
+          concurrency: state.concurrency,
+          maxFileSizeMb: state.maxFileSizeMb,
+          skipKnownModules: state.skipKnownModules,
+          zipNameTemplate: state.zipNameTemplate,
+          zipExcludePersonal: state.zipExcludePersonal,
+          namingPreview: buildNamingPreview(state.naming, state.cleanup),
           requestStats: state.requestStats,
           rollingStats: state.rollingStats,
           requestWindowDays: state.requestWindowDays,
@@ -425,13 +501,47 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       }
 
       if (method === 'POST' && pathname === '/api/naming/preview') {
-        const body = await readJsonBody<{ naming?: Partial<NamingSettings>; filters?: Partial<ContentFilters> }>(req);
+        const body = await readJsonBody<{
+          naming?: Partial<NamingSettings>;
+          filters?: Partial<ContentFilters>;
+          cleanup?: Partial<CleanupSettings>;
+          linkFormat?: 'url' | 'html';
+          includeHtmlSnapshots?: boolean;
+          concurrency?: number;
+          maxFileSizeMb?: number;
+          skipKnownModules?: boolean;
+          zipNameTemplate?: string;
+          zipExcludePersonal?: boolean;
+        }>(req);
         if (body.naming) state.naming = resolveNamingSettings({ ...state.naming, ...body.naming });
         if (body.filters) state.filters = resolveContentFilters({ ...state.filters, ...body.filters });
+        if (body.cleanup) state.cleanup = resolveCleanupSettings({ ...state.cleanup, ...body.cleanup });
+        if (body.linkFormat === 'url' || body.linkFormat === 'html') state.linkFormat = body.linkFormat;
+        if (typeof body.includeHtmlSnapshots === 'boolean') state.includeHtmlSnapshots = body.includeHtmlSnapshots;
+        if (typeof body.concurrency === 'number' && Number.isFinite(body.concurrency)) {
+          state.concurrency = Math.max(1, Math.min(24, Math.floor(body.concurrency)));
+        }
+        if (typeof body.maxFileSizeMb === 'number' && Number.isFinite(body.maxFileSizeMb)) {
+          state.maxFileSizeMb = body.maxFileSizeMb > 0 ? Math.min(10_240, Math.round(body.maxFileSizeMb * 10) / 10) : 0;
+        }
+        if (typeof body.skipKnownModules === 'boolean') state.skipKnownModules = body.skipKnownModules;
+        if (typeof body.zipNameTemplate === 'string') {
+          state.zipNameTemplate = body.zipNameTemplate.trim() || DEFAULT_ZIP_NAME_TEMPLATE;
+        }
+        if (typeof body.zipExcludePersonal === 'boolean') state.zipExcludePersonal = body.zipExcludePersonal;
+        await persistCurrentPreferences();
         sendJson(res, 200, {
           naming: state.naming,
           filters: state.filters,
-          preview: buildNamingPreview(state.naming),
+          cleanup: state.cleanup,
+          linkFormat: state.linkFormat,
+          includeHtmlSnapshots: state.includeHtmlSnapshots,
+          concurrency: state.concurrency,
+          maxFileSizeMb: state.maxFileSizeMb,
+          skipKnownModules: state.skipKnownModules,
+          zipNameTemplate: state.zipNameTemplate,
+          zipExcludePersonal: state.zipExcludePersonal,
+          preview: buildNamingPreview(state.naming, state.cleanup),
         });
         return;
       }
@@ -477,6 +587,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           state.userHint = undefined;
           state.courses = [];
           state.lastScans = [];
+          state.lastScansExpanded = false;
         }
         if (!alreadySame && !diskCached) {
           pushLog(
@@ -513,10 +624,10 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         state.baseUrl = targetUrl;
         state.client = client;
         state.authenticated = true;
-        const session = await client.checkSession();
-        state.userHint = session.userHint ?? body.username;
+        state.userHint = result.userHint ?? body.username;
         state.courses = [];
         state.lastScans = [];
+        state.lastScansExpanded = false;
         const probe = await ensureOneShotProbe(client);
         pushLog(state, 'ok', 'auth', `Signed in as ${state.userHint}.`);
         sendJson(res, 200, {
@@ -566,14 +677,14 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
             sendJson(res, 401, { ok: false, message: result.message });
             return;
           }
-          const session = await client.checkSession();
-          state.userHint = session.userHint ?? cfg.username!;
+          state.userHint = result.userHint ?? cfg.username!;
         }
         state.baseUrl = targetUrl;
         state.client = client;
         state.authenticated = true;
         state.courses = [];
         state.lastScans = [];
+        state.lastScansExpanded = false;
         const probe = await ensureOneShotProbe(client);
         pushLog(state, 'ok', 'env', `Authenticated via .env as ${state.userHint}.`);
         sendJson(res, 200, {
@@ -625,6 +736,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         state.userHint = session.userHint;
         state.courses = [];
         state.lastScans = [];
+        state.lastScansExpanded = false;
         const probe = await ensureOneShotProbe(client);
         pushLog(state, 'ok', 'auth', 'Session cookies verified.');
         sendJson(res, 200, {
@@ -643,6 +755,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         state.userHint = undefined;
         state.courses = [];
         state.lastScans = [];
+        state.lastScansExpanded = false;
         pushLog(state, 'info', 'auth', 'Signed out and cleared in-memory session.');
         sendJson(res, 200, { ok: true });
         return;
@@ -670,10 +783,12 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           courseIds?: number[];
           outDir?: string;
           expandActivities?: boolean;
+          skipKnownModules?: boolean;
           linkFormat?: 'url' | 'html';
           includeHtmlSnapshots?: boolean;
           naming?: Partial<NamingSettings>;
           filters?: Partial<ContentFilters>;
+          cleanup?: Partial<CleanupSettings>;
         }>(req);
 
         if (body.outDir && body.outDir.trim()) {
@@ -681,6 +796,11 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         }
         if (body.naming) state.naming = resolveNamingSettings({ ...state.naming, ...body.naming });
         if (body.filters) state.filters = resolveContentFilters({ ...state.filters, ...body.filters });
+        if (body.cleanup) state.cleanup = resolveCleanupSettings({ ...state.cleanup, ...body.cleanup });
+        if (body.linkFormat === 'url' || body.linkFormat === 'html') state.linkFormat = body.linkFormat;
+        if (typeof body.includeHtmlSnapshots === 'boolean') state.includeHtmlSnapshots = body.includeHtmlSnapshots;
+        if (typeof body.skipKnownModules === 'boolean') state.skipKnownModules = body.skipKnownModules;
+        await persistCurrentPreferences();
 
         const requestedIds = Array.isArray(body.courseIds) ? body.courseIds.map(Number) : [];
         if (requestedIds.length === 0) {
@@ -700,16 +820,20 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
             },
         );
 
+        const expandActivities = body.expandActivities ?? true;
         const scans: CourseScanResult[] = [];
         for (const course of selected) {
           pushLog(state, 'info', 'scan', `Scanning [${course.id}] ${course.fullname}...`);
           broadcastEvent(state, 'scan', { courseId: course.id, fullname: course.fullname, status: 'scanning' });
           const scan = await scanCourse(state.client, course, {
-            expandActivities: body.expandActivities ?? true,
+            expandActivities,
+            outDir: state.outDir,
+            skipKnownModules: Boolean(body.skipKnownModules),
             linkFormat: body.linkFormat ?? 'url',
             includeHtmlSnapshots: Boolean(body.includeHtmlSnapshots),
             naming: state.naming,
             filters: state.filters,
+            cleanup: state.cleanup,
           });
           scans.push(scan);
           pushLog(
@@ -722,10 +846,14 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         }
 
         state.lastScans = scans;
+        state.lastScansExpanded = expandActivities;
+        state.lastScansSignature = computeScanSignature(state);
         const summary = await syncCourses(state.client, scans, {
           outDir: state.outDir,
           dryRun: true,
+          linkFormat: state.linkFormat,
           naming: state.naming,
+          cleanup: state.cleanup,
         });
         state.lastSummary = summary;
 
@@ -772,13 +900,16 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         const body = await readJsonBody<{
           outDir?: string;
           concurrency?: number;
+          maxFileSizeMb?: number;
           force?: boolean;
+          skipKnownModules?: boolean;
           courseIds?: number[];
           selectedKeys?: string[];
           linkFormat?: 'url' | 'html';
           includeHtmlSnapshots?: boolean;
           naming?: Partial<NamingSettings>;
           filters?: Partial<ContentFilters>;
+          cleanup?: Partial<CleanupSettings>;
         }>(req);
 
         if (body.outDir && body.outDir.trim()) {
@@ -786,54 +917,85 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         }
         if (body.naming) state.naming = resolveNamingSettings({ ...state.naming, ...body.naming });
         if (body.filters) state.filters = resolveContentFilters({ ...state.filters, ...body.filters });
-
-        let scansToRun = state.lastScans;
-        if (Array.isArray(body.courseIds) && body.courseIds.length > 0) {
-          const wanted = new Set(body.courseIds.map(Number));
-          const matching = state.lastScans.filter((s) => wanted.has(s.course.id));
-          if (matching.length === wanted.size) {
-            scansToRun = matching;
-          } else {
-            scansToRun = [];
-            for (const id of wanted) {
-              const course =
-                state.courses.find((c) => c.id === id) ?? {
-                  id,
-                  fullname: `Course ${id}`,
-                  viewUrl: `${state.baseUrl}/course/view.php?id=${id}`,
-                };
-              pushLog(state, 'info', 'scan', `Scanning [${id}] ${course.fullname}...`);
-              scansToRun.push(
-                await scanCourse(state.client, course, {
-                  expandActivities: true,
-                  linkFormat: body.linkFormat ?? 'url',
-                  includeHtmlSnapshots: Boolean(body.includeHtmlSnapshots),
-                  naming: state.naming,
-                  filters: state.filters,
-                }),
-              );
-            }
-          }
+        if (body.cleanup) state.cleanup = resolveCleanupSettings({ ...state.cleanup, ...body.cleanup });
+        if (body.linkFormat === 'url' || body.linkFormat === 'html') state.linkFormat = body.linkFormat;
+        if (typeof body.includeHtmlSnapshots === 'boolean') state.includeHtmlSnapshots = body.includeHtmlSnapshots;
+        if (typeof body.concurrency === 'number' && Number.isFinite(body.concurrency)) {
+          state.concurrency = Math.max(1, Math.min(24, Math.floor(body.concurrency)));
         }
-
-        if (scansToRun.length === 0) {
-          sendJson(res, 400, { error: 'Run a dry-run preview or pass courseIds first.' });
-          return;
+        if (typeof body.maxFileSizeMb === 'number' && Number.isFinite(body.maxFileSizeMb)) {
+          state.maxFileSizeMb = body.maxFileSizeMb > 0 ? Math.min(10_240, Math.round(body.maxFileSizeMb * 10) / 10) : 0;
         }
+        if (typeof body.skipKnownModules === 'boolean') state.skipKnownModules = body.skipKnownModules;
+        await persistCurrentPreferences();
 
+        // Reserve the sync slot BEFORE scanning so concurrent /api/sync calls cannot race past the 409 guard.
         state.syncing = true;
         const controller = new AbortController();
         state.abortController = controller;
-        pushLog(state, 'info', 'sync', `Starting sync into ${state.outDir}...`);
 
         let summary: SyncSummary;
         try {
+          const currentScanSig = computeScanSignature(state);
+          const scanCacheValid = state.lastScansExpanded && state.lastScansSignature === currentScanSig;
+          let scansToRun = scanCacheValid ? state.lastScans : [];
+          if (Array.isArray(body.courseIds) && body.courseIds.length > 0) {
+            const wanted = new Set(body.courseIds.map(Number));
+            const matching = scanCacheValid ? state.lastScans.filter((s) => wanted.has(s.course.id)) : [];
+            if (matching.length === wanted.size) {
+              scansToRun = matching;
+              pushLog(state, 'info', 'scan', `Reusing fresh dry-run scan for ${matching.length} course(s) (0 extra scan requests).`);
+            } else {
+              scansToRun = [];
+              for (const id of wanted) {
+                if (controller.signal.aborted) break;
+                const course =
+                  state.courses.find((c) => c.id === id) ?? {
+                    id,
+                    fullname: `Course ${id}`,
+                    viewUrl: `${state.baseUrl}/course/view.php?id=${id}`,
+                  };
+                pushLog(state, 'info', 'scan', `Scanning [${id}] ${course.fullname}...`);
+                scansToRun.push(
+                  await scanCourse(state.client, course, {
+                    expandActivities: true,
+                    outDir: state.outDir,
+                    skipKnownModules: Boolean(body.skipKnownModules),
+                    linkFormat: state.linkFormat,
+                    includeHtmlSnapshots: state.includeHtmlSnapshots,
+                    naming: state.naming,
+                    filters: state.filters,
+                    cleanup: state.cleanup,
+                    signal: controller.signal,
+                  }),
+                );
+              }
+              state.lastScans = scansToRun;
+              state.lastScansExpanded = true;
+              state.lastScansSignature = currentScanSig;
+            }
+          }
+
+          if (scansToRun.length === 0) {
+            sendJson(res, 400, { error: 'Run a dry-run preview or pass courseIds first.' });
+            return;
+          }
+
+          pushLog(
+            state,
+            'info',
+            'sync',
+            `Starting sync into ${state.outDir}${state.maxFileSizeMb > 0 ? ` (max file size: ${state.maxFileSizeMb} MiB)` : ''}...`,
+          );
           summary = await syncCourses(state.client, scansToRun, {
             outDir: state.outDir,
             dryRun: false,
-            concurrency: body.concurrency ?? envCfg.concurrency ?? 5,
+            concurrency: body.concurrency ?? state.concurrency ?? envCfg.concurrency ?? 5,
+            maxFileSizeMb: state.maxFileSizeMb,
             force: Boolean(body.force),
+            linkFormat: state.linkFormat,
             naming: state.naming,
+            cleanup: state.cleanup,
             selectedKeys: Array.isArray(body.selectedKeys) ? body.selectedKeys : undefined,
             signal: controller.signal,
             onProgress: (ev: DownloadProgressEvent) => {
@@ -842,12 +1004,36 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
                 completed: ev.completed,
                 total: ev.total,
                 bytesWritten: ev.bytesWritten,
+                newCount: ev.newCount ?? 0,
+                updatedCount: ev.updatedCount ?? 0,
+                migratedCount: ev.migratedCount ?? 0,
+                skippedCount: ev.skippedCount ?? 0,
+                failedCount: ev.failedCount ?? 0,
+                changeKind: ev.changeKind,
+                skipReason: ev.skipReason,
                 title: ev.item?.title,
                 relativePath: ev.savedPath ?? ev.item?.relativePath,
                 error: ev.error,
               });
-              if (ev.phase === 'item-done') pushLog(state, 'ok', 'sync', `Saved ${ev.savedPath}`);
-              if (ev.phase === 'item-skip') pushLog(state, 'info', 'sync', `Skipped unchanged: ${ev.item?.title}`);
+              if (ev.phase === 'item-done') {
+                if (ev.changeKind === 'format-upgraded') {
+                  pushLog(state, 'ok', 'sync', `Upgraded naming/format (${ev.item?.kind ?? 'doc'}): ${ev.previousPath} -> ${ev.savedPath}`);
+                } else if (ev.changeKind === 'updated') {
+                  pushLog(state, 'ok', 'sync', `Updated content: ${ev.savedPath}`);
+                } else {
+                  pushLog(state, 'ok', 'sync', `Saved ${ev.savedPath}`);
+                }
+              }
+              if (ev.phase === 'item-migrate') {
+                pushLog(state, 'ok', 'sync', `Upgraded naming/format (renamed): ${ev.previousPath ?? ''} -> ${ev.savedPath}`);
+              }
+              if (ev.phase === 'item-skip') {
+                if (ev.skipReason === 'exceeds-size-limit') {
+                  pushLog(state, 'warn', 'sync', `Skipped (size limit): ${ev.item?.title} — ${ev.error ?? ''}`);
+                } else {
+                  pushLog(state, 'info', 'sync', `Skipped unchanged: ${ev.item?.title}`);
+                }
+              }
               if (ev.phase === 'item-error') pushLog(state, 'error', 'sync', `Failed ${ev.item?.title}: ${ev.error}`);
             },
           });
@@ -857,14 +1043,78 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         }
 
         state.lastSummary = summary;
+        for (const grp of summary.duplicateGroups) {
+          pushLog(
+            state,
+            'info',
+            'dedupe',
+            `Kept "${grp.kept}" (${grp.action === 'deduplicated' ? 'linked/removed' : 'matching'} ${grp.duplicates.length} duplicate(s): ${grp.duplicates.join(', ')})`,
+          );
+        }
+        const newSaved = Math.max(0, summary.downloaded - summary.updated);
+        const extraParts = [
+          summary.updated > 0 ? `${summary.updated} updated` : '',
+          summary.migrated > 0 ? `${summary.migrated} upgraded/renamed` : '',
+          summary.purged > 0 ? `${summary.purged} purged` : '',
+          summary.deduplicated > 0 ? `${summary.deduplicated} deduplicated` : '',
+          summary.skippedLarge > 0 ? `${summary.skippedLarge} over size cap` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
         pushLog(
           state,
           summary.failed > 0 ? 'warn' : 'ok',
           'sync',
-          `Done in ${(summary.durationMs / 1000).toFixed(1)}s — ${summary.downloaded} saved, ${summary.skipped} skipped, ${summary.failed} failed.`,
+          `Done in ${(summary.durationMs / 1000).toFixed(1)}s — ${newSaved} new${extraParts ? `, ${extraParts}` : ''}, ${summary.skipped} skipped, ${summary.failed} failed.`,
         );
         broadcastEvent(state, 'done', summary);
         sendJson(res, 200, summary);
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/archive/cleanup') {
+        if (state.syncing) {
+          sendJson(res, 409, { error: 'Cannot run offline cleanup while a sync is active.' });
+          return;
+        }
+        const body = await readJsonBody<{
+          outDir?: string;
+          naming?: Partial<NamingSettings>;
+          cleanup?: Partial<CleanupSettings>;
+          dryRun?: boolean;
+          courseFolders?: string[];
+        }>(req);
+        const targetOut = body.outDir && body.outDir.trim() ? path.resolve(body.outDir.trim()) : state.outDir;
+        if (body.naming) state.naming = resolveNamingSettings({ ...state.naming, ...body.naming });
+        if (body.cleanup) state.cleanup = resolveCleanupSettings({ ...state.cleanup, ...body.cleanup });
+        if (body.naming || body.cleanup) await persistCurrentPreferences();
+        pushLog(
+          state,
+          'info',
+          'cleanup',
+          `Running offline local formatting & cleanup on ${targetOut}${body.dryRun ? ' (dry-run preview)' : ''} (0 Moodle requests)...`,
+        );
+        const result = await cleanExistingArchive(targetOut, {
+          naming: state.naming,
+          cleanup: state.cleanup,
+          courseFolders: body.courseFolders,
+          dryRun: Boolean(body.dryRun),
+        });
+        for (const grp of result.duplicateGroups) {
+          pushLog(
+            state,
+            'info',
+            'dedupe',
+            `Kept "${grp.kept}" (${grp.action === 'deduplicated' ? 'deduplicated' : 'matching'} ${grp.duplicates.length} duplicate(s): ${grp.duplicates.join(', ')})`,
+          );
+        }
+        pushLog(
+          state,
+          'ok',
+          'cleanup',
+          `Offline cleanup ${result.dryRun ? 'preview' : 'complete'}: ${result.coursesScanned} course(s), ${result.markdownCleaned} Markdown cleaned, ${result.renamed} renamed, ${result.deduplicated} deduplicated (${(result.bytesSaved / 1024).toFixed(1)} KiB saved), ${result.duplicateGroups.length} duplicate group(s) found.`,
+        );
+        sendJson(res, 200, result);
         return;
       }
 
@@ -876,6 +1126,48 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           return;
         }
         sendJson(res, 200, { ok: true, cancelling: false });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/archive/zip') {
+        const body = await readJsonBody<{
+          outDir?: string;
+          courseFolders?: string[];
+          zipName?: string;
+          excludePersonal?: boolean;
+        }>(req);
+        const targetOut = body.outDir && body.outDir.trim() ? path.resolve(body.outDir.trim()) : state.outDir;
+        const courseFolders = Array.isArray(body.courseFolders) && body.courseFolders.length > 0 ? body.courseFolders : undefined;
+        const excludePersonal = typeof body.excludePersonal === 'boolean' ? body.excludePersonal : state.zipExcludePersonal;
+        const nameTpl = typeof body.zipName === 'string' && body.zipName.trim() ? body.zipName.trim() : state.zipNameTemplate;
+        if (typeof body.zipName === 'string' && body.zipName.trim()) state.zipNameTemplate = nameTpl;
+        if (typeof body.excludePersonal === 'boolean') state.zipExcludePersonal = excludePersonal;
+        await persistCurrentPreferences();
+        const zipFilename = formatZipFilename(nameTpl, { courseFolders });
+        pushLog(
+          state,
+          'info',
+          'zip',
+          `Packaging ${zipFilename} from ${targetOut} (audit metadata excluded${excludePersonal ? '; personal progress/grades opted out, deadlines preserved' : ''})...`,
+        );
+        res.writeHead(200, {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': `attachment; filename="${zipFilename}"`,
+          'Cache-Control': 'no-store',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        const summary = await streamCleanZipArchive(res, {
+          outDir: targetOut,
+          courseFolders,
+          excludePersonal,
+        });
+        res.end();
+        pushLog(
+          state,
+          'ok',
+          'zip',
+          `Exported ${zipFilename} (${summary.fileCount} files, ${(summary.zipBytes / 1048576).toFixed(2)} MiB, ${summary.excludedCount} excluded${summary.sanitizedCount ? `, ${summary.sanitizedCount} Markdown sanitized` : ''}).`,
+        );
         return;
       }
 

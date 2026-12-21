@@ -48,9 +48,9 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
 
 ## Design & Environment Invariants
 - **Obsidian indexes (`<Folder> Index.md`, root `Moodle Archive Index.md`):** Use **standard GitHub Flavored Markdown links only** (`[Title](encoded/relative/path.ext)`) — **zero `[[wikilinks]]`**. Merge course/section/subsection summary at the top, separated from the outline by `---`.
-- **Assignments (`assign`):** Separate `_Assessment Instructions.md` (with deadlines) and `_Graded Feedback.md` (with submitted indicator, grade, and feedback). **Exclude student's own uploaded submission files**; keep `Brief/` and `Feedback/`.
+- **Assignments (`assign`):** Separate `Assessment Instructions.md` (with deadlines) and `Graded Feedback.md` (with submitted indicator, grade, and feedback) — no leading underscores on exported content files. **Exclude student's own uploaded submission files**; keep `Brief/` and `Feedback/`.
 - **Form / poll modules (`feedback`, `choice`, `survey`, `questionnaire`):** Note them **unlinked** in `<Folder> Index.md` without fetching or downloading them.
-- **Safety & secrets:** Never expose passwords or cookie values over `/api/status`; keep `.env`, `Cookies.txt`, `courses/`, `logs/`, `moodle-archiver-*.log`, `.moodle-archiver-manifest.json`, and `_audit.json` private and git-ignored.
+- **Safety & secrets:** Never expose passwords or cookie values over `/api/status`; keep `.env`, `Cookies.txt`, `courses/`, `logs/`, `moodle-archiver-*.log`, `.moodle-archiver-manifest.json`, `.moodle-archiver-settings.json`, and `_audit.json` private and git-ignored.
 - **GUI request guard:** Keep `checkLoopbackRequest()` in `src/server.ts` running before every route (Host allow-list, Origin / `Sec-Fetch-Site` check, `application/json`-only `POST`). Never add CORS headers, and any new GUI `fetch` must send `Content-Type: application/json`.
 - **Sync state:** Never reset `state.syncing` / `abortController` in the shared error handler; only `/api/sync`'s own `finally` may clear them.
 - **Write containment:** All disk writes go through `toFsPath()` (throws outside `outDir`); stored manifest / `_audit.json` paths are filtered by `isSafeRelativePath()` on load.
@@ -60,14 +60,14 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
   - On Windows PowerShell 5.1, prefer short scratch `.py` scripts over complex quoted `python -c "..."` one-liners.
 
 ## Versioning Policy
-- Current release: **`v1.0.7`** (see [CHANGELOG.md](CHANGELOG.md)).
+- Current release: **`v1.0.15`** (see [CHANGELOG.md](CHANGELOG.md)).
 - Bump **minor** (`v1.x.0`, e.g., `v1.1.0`) when adding support for a newly discovered Moodle version.
 - Bump **patch** (`v1.0.x`, e.g., `v1.0.1`) for new features, improvements, or bug fixes.
 
 ## Documentation & Verification
 - User guide & strong live-site warnings: [README.md](README.md)
 - Technical architecture, API routes & security model: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Always run offline verification after edits: `pnpm run typecheck`, `pnpm test` (22/22), `pnpm run build`.
+- Always run offline verification after edits: `pnpm run typecheck`, `pnpm test` (40/40), `pnpm run build`.
 
 ## Next Roadmap Ideas
 - [ ] Run first live `dry-run --fast`, full `dry-run`, and `sync` against enrolled courses (with explicit user confirmation first)
@@ -77,5 +77,5 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
 - [x] Harden local GUI against CSRF / DNS rebinding and tampered manifest paths (`v1.0.2`)
 - [x] Fix course / section / subsection summary (description) capture in the named index files (Moodle 4.5 `[data-for="sectioninfo"]` selector added in `v1.0.5`)
 - [ ] Split `src/scanner.ts` (~1.9k lines) into per-activity modules
-- [ ] Reserve the sync slot before `/api/sync`'s scan phase (two near-simultaneous sync requests can both pass the `409` check while scanning)
+- [x] Reserve the sync slot before `/api/sync`'s scan phase (`v1.0.8`)
 - Never commit or share `.env`, `config.json`, `Cookies.txt`, session tokens, `.moodle-archiver-manifest.json`, `_audit.json`, or course credentials.

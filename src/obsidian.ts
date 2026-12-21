@@ -1,13 +1,16 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { htmlToMarkdown } from './html.js';
+import { cleanHeadingTitle, htmlToMarkdown } from './html.js';
+import { fixGluedAcademicPrefixes, resolveCleanupSettings } from './naming.js';
 import { joinRelativePath, sanitizeSegment, toFsPath } from './paths.js';
-import type { ArchiveItem, CourseScanResult } from './types.js';
+import type { ArchiveItem, CleanupSettings, CourseScanResult, CourseSectionNode } from './types.js';
 
 /** Legacy fixed index name (pre-v1.0.3); removed automatically when a named index is written. */
 export const LEGACY_INDEX_FILENAME = '_Index.md';
 /** Legacy standalone section summary file (pre-v1.0.7); now merged into `<Section> Index.md`. */
 export const LEGACY_SECTION_SUMMARY_FILENAME = '_Section Summary.md';
+/** Legacy standalone course summary file (pre-v1.0.8); now merged into `<Course> Index.md`. */
+export const LEGACY_COURSE_SUMMARY_FILENAME = '_Course Summary.md';
 /** Root vault index (no single course to name it after). */
 export const ROOT_INDEX_FILENAME = 'Moodle Archive Index.md';
 
@@ -21,13 +24,18 @@ export function indexFileName(folderLabel: string): string {
 }
 
 /**
- * Encode a POSIX relative path for standard GitHub Flavored Markdown links
+ * Encode a POSIX relative path for standard GitHub Flavored Markdown & Obsidian links
  * (never uses [[wikilinks]]).
+ *
+ * Uses `encodeURI` (not `encodeURIComponent`) + `%28`/`%29` for parentheses so that:
+ *  - Spaces become `%20` and parentheses never terminate Markdown link destinations early
+ *  - `&`, `,`, `+`, `'`, `!` stay literal, because Obsidian's link resolver runs `decodeURI()`
+ *    (which does NOT decode `%26` or `%2C` — causing Obsidian Graph View to orphan files with `&` or `,`).
  */
 export function encodeMarkdownPath(posixPath: string): string {
   return posixPath
     .split('/')
-    .map((seg) => encodeURIComponent(seg))
+    .map((seg) => encodeURI(seg).replace(/\(/g, '%28').replace(/\)/g, '%29').replace(/#/g, '%23'))
     .join('/');
 }
 
@@ -47,25 +55,48 @@ interface AssessmentRow {
   submitted: boolean | null;
   submissionStatus: string;
   grade: string;
-  deadlinesText: string;
+  dueText: string;
+  openedText: string;
   instructionsPath?: string;
   feedbackPath?: string;
+}
+
+const MONTH_ABBR: Record<string, string> = {
+  january: 'Jan', february: 'Feb', march: 'Mar', april: 'Apr',
+  may: 'May', june: 'Jun', july: 'Jul', august: 'Aug',
+  september: 'Sep', october: 'Oct', november: 'Nov', december: 'Dec',
+};
+
+/** Shorten verbose Moodle dates like "Tuesday, 10 November 2026, 2:59 PM" -> "10 Nov 2026, 2:59 PM". */
+export function formatCompactDate(raw: string): string {
+  return raw
+    .replace(/^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+/i, '')
+    .replace(
+      /\b(January|February|March|April|May|June|July|August|September|October|November|December)\b/gi,
+      (m) => MONTH_ABBR[m.toLowerCase()] ?? m,
+    )
+    .replace(/,\s*12:00\s*AM\b/i, '')
+    .trim();
 }
 
 function escapeCell(text: string): string {
   return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim();
 }
 
+/**
+ * Render a clean, compact 5-column Markdown assessment table (no verbose "Time remaining" clutter).
+ */
 function renderAssessmentTable(rows: AssessmentRow[], fromDir: string): string {
   if (rows.length === 0) return '';
-  const header = '| Course | Assessment | Submitted | Grade | Deadlines | Files |';
-  const sep = '| --- | --- | --- | --- | --- | --- |';
+  const header = '| Assessment | Due | Status | Grade | Files |';
+  const sep = '| --- | --- | --- | --- | --- |';
   const lines = rows.map((r) => {
-    const subText = r.submitted === true ? 'Yes' : r.submitted === false ? 'No' : r.submissionStatus || '—';
+    const dueCell = r.dueText || (r.openedText ? `Opens ${r.openedText}` : '—');
+    const subText = r.submitted === true ? 'Submitted' : r.submitted === false ? 'Not submitted' : r.submissionStatus || '—';
     const links: string[] = [];
     if (r.instructionsPath) links.push(`[Instructions](${markdownRelativeLink(fromDir, r.instructionsPath)})`);
     if (r.feedbackPath) links.push(`[Feedback](${markdownRelativeLink(fromDir, r.feedbackPath)})`);
-    return `| ${escapeCell(r.courseName)} | ${escapeCell(r.title)} | ${escapeCell(subText)} | ${escapeCell(r.grade || '—')} | ${escapeCell(r.deadlinesText || '—')} | ${links.join(' · ') || '—'} |`;
+    return `| ${escapeCell(r.title)} | ${escapeCell(dueCell)} | ${escapeCell(subText)} | ${escapeCell(r.grade || '—')} | ${links.join(' · ') || '—'} |`;
   });
   return [header, sep, ...lines].join('\n');
 }
@@ -88,7 +119,8 @@ function collectAssessments(
         submitted: null,
         submissionStatus: '',
         grade: '',
-        deadlinesText: '',
+        dueText: '',
+        openedText: '',
       };
       byModule.set(key, row);
     }
@@ -102,12 +134,77 @@ function collectAssessments(
       if (item.assessmentMeta.submitted !== null) row.submitted = item.assessmentMeta.submitted;
       if (item.assessmentMeta.submissionStatus) row.submissionStatus = item.assessmentMeta.submissionStatus;
       if (item.assessmentMeta.grade) row.grade = item.assessmentMeta.grade;
-      if (item.assessmentMeta.deadlines.length > 0 && !row.deadlinesText) {
-        row.deadlinesText = item.assessmentMeta.deadlines.map((d) => `${d.label}: ${d.value}`).join('; ');
+      for (const d of item.assessmentMeta.deadlines) {
+        const lower = d.label.toLowerCase();
+        if ((lower === 'due' || lower.includes('due date') || lower.includes('cut-off')) && !row.dueText) {
+          row.dueText = formatCompactDate(d.value);
+        } else if ((lower.startsWith('open') || lower.includes('available')) && !row.openedText) {
+          row.openedText = formatCompactDate(d.value);
+        }
       }
     }
   }
   return Array.from(byModule.values());
+}
+
+function formatIndexHeading(rawTitle: string, cleanup: CleanupSettings): string {
+  let t = rawTitle;
+  if (cleanup.cleanGluedPrefixes) t = fixGluedAcademicPrefixes(t);
+  if (cleanup.cleanHeadingUnderscores) t = cleanHeadingTitle(t);
+  return t;
+}
+
+/** Group section items into clear, scannable categories instead of one flat list. */
+function renderGroupedSectionItems(
+  secItems: ArchiveItem[],
+  courseFolder: string,
+  fromDir: string,
+  actualPaths: Map<string, string>,
+  duplicateNotes?: Map<string, string>,
+): string[] {
+  const groups: Array<{ heading: string; items: ArchiveItem[] }> = [
+    { heading: 'Assessments', items: [] },
+    { heading: 'Files & Slides', items: [] },
+    { heading: 'Pages, Books & Notes', items: [] },
+    { heading: 'Forums & Discussions', items: [] },
+    { heading: 'External Links', items: [] },
+    { heading: 'Other Resources', items: [] },
+  ];
+
+  for (const item of secItems) {
+    if (item.moduleType === 'assign' || item.moduleType === 'quiz' || item.moduleType === 'workshop') {
+      groups[0]!.items.push(item);
+    } else if (item.moduleType === 'resource' || item.moduleType === 'folder') {
+      groups[1]!.items.push(item);
+    } else if (item.moduleType === 'page' || item.moduleType === 'book' || item.moduleType === 'label' || item.moduleType === 'lesson') {
+      groups[2]!.items.push(item);
+    } else if (item.moduleType === 'forum') {
+      groups[3]!.items.push(item);
+    } else if (item.moduleType === 'url' || item.moduleType === 'description_link') {
+      groups[4]!.items.push(item);
+    } else {
+      groups[5]!.items.push(item);
+    }
+  }
+
+  const blocks: string[] = [];
+  for (const g of groups) {
+    if (g.items.length === 0) continue;
+    const lines = g.items.map((item) => {
+      const target = actualPaths.get(item.key) ?? joinRelativePath([courseFolder, item.relativePath]);
+      const note = duplicateNotes?.get(item.key);
+      const link = `- [${item.title}](${markdownRelativeLink(fromDir, target)})`;
+      return note ? `${link} *(${note})*` : link;
+    });
+    blocks.push(`### ${g.heading}\n\n${lines.join('\n')}`);
+  }
+  return blocks;
+}
+
+function sectionMoodleUrl(scan: CourseScanResult, sec: CourseSectionNode, baseUrl: string): string {
+  if (sec.viewUrl) return sec.viewUrl;
+  const courseUrl = scan.course.viewUrl || `${baseUrl}/course/view.php?id=${scan.course.id}`;
+  return `${courseUrl}#section-${sec.number}`;
 }
 
 export interface GeneratedIndexFile {
@@ -116,36 +213,52 @@ export interface GeneratedIndexFile {
   content: string;
   /** True for section and subsection index files (used to clean up legacy `_Section Summary.md`). */
   isSection?: boolean;
+  /** True for course index files (used to clean up legacy `_Course Summary.md`). */
+  isCourse?: boolean;
+}
+
+export interface BuildIndexesOptions {
+  cleanup?: Partial<CleanupSettings>;
+  /** Optional per-item read-only note (e.g. "same file as 05 Week 03" or "linked to 05 Week 03"). */
+  duplicateNotes?: Map<string, string>;
 }
 
 /**
- * Pure generator for Obsidian-ready standard GFM index files:
- *  - Root `<outDir>/Moodle Archive Index.md` (all courses + all assessments/deadlines/submissions)
- *  - Course `<Course>/<Course> Index.md` (course summary at top + `---` + assessments + full outline)
- *  - Section & subsection `<.../<Section> Index.md>` (section summary at top + `---` + contents outline)
+ * Pure generator for clean, scannable Obsidian-ready standard GFM index files:
+ *  - Root `<outDir>/Moodle Archive Index.md` (courses table + Moodle links + per-course assessment tables)
+ *  - Course `<Course>/<Course> Index.md` (nav + summary/note + compact deadlines + sections table + collapsible item tree)
+ *  - Section & subsection `<.../<Section> Index.md>` (breadcrumbs + Moodle link + summary/note + grouped contents)
  */
 export function buildObsidianIndexes(
   scans: CourseScanResult[],
   baseUrl: string,
   actualPaths: Map<string, string> = new Map(),
+  options: BuildIndexesOptions = {},
 ): GeneratedIndexFile[] {
+  const cleanup = resolveCleanupSettings(options.cleanup);
+  const duplicateNotes = options.duplicateNotes;
   const outputs: GeneratedIndexFile[] = [];
-  const allAssessments: AssessmentRow[] = [];
-  const courseLinks: string[] = [];
+  const assessmentsByCourse: Array<{ courseName: string; courseIndexRel: string; rows: AssessmentRow[] }> = [];
+  const courseTableRows: string[] = [];
 
   for (const scan of scans) {
+    const courseDisplayTitle = formatIndexHeading(scan.course.fullname, cleanup);
     const courseFolder = sanitizeSegment(scan.course.fullname, { fallback: `course-${scan.course.id}` });
     const courseIndexRel = joinRelativePath([courseFolder, indexFileName(courseFolder)]);
+    const courseMoodleUrl = scan.course.viewUrl || `${baseUrl}/course/view.php?id=${scan.course.id}`;
     const courseAssessments = collectAssessments(scan, courseFolder, actualPaths);
-    allAssessments.push(...courseAssessments);
+    if (courseAssessments.length > 0) {
+      assessmentsByCourse.push({ courseName: courseDisplayTitle, courseIndexRel, rows: courseAssessments });
+    }
 
     const topSections = scan.sections.filter((s) => !s.isSubsection);
     const subSections = scan.sections.filter((s) => s.isSubsection);
-    courseLinks.push(
-      `- [${scan.course.fullname}](${markdownRelativeLink('', courseIndexRel)}) — ${topSections.length} section(s), ${subSections.length} subsection(s), ${scan.items.length} item(s)`,
+    const secLabel = subSections.length > 0 ? `${topSections.length} (${subSections.length} sub)` : String(topSections.length);
+    courseTableRows.push(
+      `| [${escapeCell(courseDisplayTitle)}](${markdownRelativeLink('', courseIndexRel)}) | ${secLabel} | ${scan.items.length} | [Open on Moodle](${courseMoodleUrl}) |`,
     );
 
-    // Group items and unlinked form/poll modules by their exact sectionPath string.
+    // Group items and unlinked form/empty modules by their exact sectionPath string.
     const itemsBySectionKey = new Map<string, ArchiveItem[]>();
     for (const item of scan.items) {
       if (item.moduleType === 'course_summary' || item.moduleType === 'section_summary') continue;
@@ -163,10 +276,11 @@ export function buildObsidianIndexes(
       notedBySectionKey.set(sk, arr);
     }
 
-    // Build section & subsection index files (named after their own folder).
+    const sectionById = new Map(scan.sections.map((s) => [s.id, s]));
     const sectionIndexRel = (pathParts: string[]): string =>
       joinRelativePath([courseFolder, ...pathParts, indexFileName(pathParts[pathParts.length - 1] ?? courseFolder)]);
-    const childSubsectionsByParent = new Map<string, typeof scan.sections>();
+
+    const childSubsectionsByParent = new Map<string, CourseSectionNode[]>();
     for (const sec of scan.sections) {
       if (sec.parentId) {
         const list = childSubsectionsByParent.get(sec.parentId) ?? [];
@@ -175,46 +289,80 @@ export function buildObsidianIndexes(
       }
     }
 
+    // Build section & subsection index files.
     for (const sec of scan.sections) {
       const secDirRel = joinRelativePath([courseFolder, ...sec.pathParts]);
       const secIndexRel = sectionIndexRel(sec.pathParts);
-      const parts: string[] = [`# ${sec.title}`];
+      const secUrl = sectionMoodleUrl(scan, sec, baseUrl);
+      const secDisplayTitle = formatIndexHeading(sec.title, cleanup);
+      const navLinks: string[] = [];
+      if (sec.parentId) {
+        const parent = sectionById.get(sec.parentId);
+        if (parent) {
+          navLinks.push(
+            `[← ${formatIndexHeading(parent.title, cleanup)}](${markdownRelativeLink(secDirRel, sectionIndexRel(parent.pathParts))})`,
+          );
+        }
+      }
+      navLinks.push(`[← ${courseDisplayTitle}](${markdownRelativeLink(secDirRel, courseIndexRel)})`);
+      navLinks.push(`[Open ${sec.isSubsection ? 'Subsection' : 'Section'} on Moodle](${secUrl})`);
 
-      const summaryMd = sec.summaryHtml.trim() ? htmlToMarkdown(sec.summaryHtml, baseUrl).trim() : '';
+      const parts: string[] = [`# ${secDisplayTitle}`, navLinks.join(' · ')];
+
+      const summaryMd = sec.summaryHtml.trim() ? htmlToMarkdown(sec.summaryHtml, baseUrl, undefined, cleanup).trim() : '';
       if (summaryMd) {
         parts.push(summaryMd);
+      } else {
+        const scope = sec.isSubsection ? 'subsection' : 'section';
+        parts.push(`> [!NOTE]\n> *No description was provided on Moodle for this ${scope}.*`);
       }
       parts.push('---');
 
-      const outlineLines: string[] = ['## Contents'];
+      const contentBlocks: string[] = [];
       const childSubs = childSubsectionsByParent.get(sec.id) ?? [];
-      for (const child of childSubs) {
-        const childIndexRel = sectionIndexRel(child.pathParts);
-        outlineLines.push(`- **Subsection:** [${child.title}](${markdownRelativeLink(secDirRel, childIndexRel)})`);
+      if (childSubs.length > 0) {
+        const subLines = childSubs.map((child) => {
+          const childIdx = sectionIndexRel(child.pathParts);
+          const childUrl = sectionMoodleUrl(scan, child, baseUrl);
+          return `- [${formatIndexHeading(child.title, cleanup)}](${markdownRelativeLink(secDirRel, childIdx)}) · [Moodle](${childUrl})`;
+        });
+        contentBlocks.push(`### Subsections\n\n${subLines.join('\n')}`);
       }
+
       const secItems = itemsBySectionKey.get(sec.pathParts.join('/')) ?? [];
-      for (const item of secItems) {
-        const target = actualPaths.get(item.key) ?? joinRelativePath([courseFolder, item.relativePath]);
-        outlineLines.push(`- [${item.title}](${markdownRelativeLink(secDirRel, target)}) \`${item.moduleType}\``);
-      }
+      contentBlocks.push(...renderGroupedSectionItems(secItems, courseFolder, secDirRel, actualPaths, duplicateNotes));
+
       const secForms = notedBySectionKey.get(sec.pathParts.join('/')) ?? [];
-      for (const form of secForms) {
-        outlineLines.push(`- ${form.title} *(form/poll module: \`${form.moduleType}\`, not downloaded)*`);
+      if (secForms.length > 0) {
+        const formLines = secForms.map((form) => {
+          const noteText = form.note ?? `form/poll module: \`${form.moduleType}\`, not downloaded`;
+          return `- ${form.title} *(${noteText})*`;
+        });
+        contentBlocks.push(`### Not Downloaded\n\n${formLines.join('\n')}`);
       }
-      if (outlineLines.length === 1) {
-        outlineLines.push('_No downloadable items in this section._');
+
+      if (contentBlocks.length === 0) {
+        parts.push('## Contents\n\n_No downloadable items in this section._');
+      } else {
+        parts.push(`## Contents\n\n${contentBlocks.join('\n\n')}`);
       }
-      parts.push(outlineLines.join('\n'));
       outputs.push({ relPath: secIndexRel, content: `${parts.join('\n\n')}\n`, isSection: true });
     }
 
-    // Build course index (summary at top, horizontal rule, assessments + outline below).
-    const courseParts: string[] = [`# ${scan.course.fullname}`];
+    // Build course index (clean nav + description/note + compact deadlines + scannable Sections table).
+    const courseNav = [
+      `[← Archive Index](${markdownRelativeLink(courseFolder, ROOT_INDEX_FILENAME)})`,
+      `[Open Course on Moodle](${courseMoodleUrl})`,
+    ].join(' · ');
+    const courseParts: string[] = [`# ${courseDisplayTitle}`, courseNav];
+
     const courseSummaryMd = scan.courseSummaryHtml?.trim()
-      ? htmlToMarkdown(scan.courseSummaryHtml, baseUrl).trim()
+      ? htmlToMarkdown(scan.courseSummaryHtml, baseUrl, undefined, cleanup).trim()
       : '';
     if (courseSummaryMd) {
       courseParts.push(courseSummaryMd);
+    } else {
+      courseParts.push('> [!NOTE]\n> *No course description was provided on Moodle.*');
     }
     courseParts.push('---');
 
@@ -222,42 +370,61 @@ export function buildObsidianIndexes(
       courseParts.push(`## Assessments & Deadlines\n\n${renderAssessmentTable(courseAssessments, courseFolder)}`);
     }
 
-    const outlineLines: string[] = ['## Course Outline'];
+    // Compact Sections Overview table (easy side-by-side comparison with Moodle; no raw HTML <details>).
+    const secTableRows: string[] = [
+      '| # | Section | Items | Moodle |',
+      '| --- | --- | ---: | --- |',
+    ];
+
     for (const sec of topSections) {
-      const secIndexRel = sectionIndexRel(sec.pathParts);
-      outlineLines.push(`- [${sec.title}](${markdownRelativeLink(courseFolder, secIndexRel)})`);
+      const secIndex = sectionIndexRel(sec.pathParts);
+      const secUrl = sectionMoodleUrl(scan, sec, baseUrl);
       const childSubs = childSubsectionsByParent.get(sec.id) ?? [];
+      const directItems = itemsBySectionKey.get(sec.pathParts.join('/')) ?? [];
+      const subItemCount = childSubs.reduce((sum, c) => sum + (itemsBySectionKey.get(c.pathParts.join('/'))?.length ?? 0), 0);
+      const totalSecItems = directItems.length + subItemCount;
+
+      secTableRows.push(
+        `| ${String(sec.number).padStart(2, '0')} | [${escapeCell(formatIndexHeading(sec.title, cleanup))}](${markdownRelativeLink(courseFolder, secIndex)}) | ${totalSecItems} | [Open](${secUrl}) |`,
+      );
+
       for (const child of childSubs) {
-        const childIndexRel = sectionIndexRel(child.pathParts);
-        outlineLines.push(`  - [${child.title}](${markdownRelativeLink(courseFolder, childIndexRel)})`);
-        for (const item of itemsBySectionKey.get(child.pathParts.join('/')) ?? []) {
-          const target = actualPaths.get(item.key) ?? joinRelativePath([courseFolder, item.relativePath]);
-          outlineLines.push(`    - [${item.title}](${markdownRelativeLink(courseFolder, target)}) \`${item.moduleType}\``);
-        }
-        for (const form of notedBySectionKey.get(child.pathParts.join('/')) ?? []) {
-          outlineLines.push(`    - ${form.title} *(form/poll module: \`${form.moduleType}\`, not downloaded)*`);
-        }
-      }
-      for (const item of itemsBySectionKey.get(sec.pathParts.join('/')) ?? []) {
-        const target = actualPaths.get(item.key) ?? joinRelativePath([courseFolder, item.relativePath]);
-        outlineLines.push(`  - [${item.title}](${markdownRelativeLink(courseFolder, target)}) \`${item.moduleType}\``);
-      }
-      for (const form of notedBySectionKey.get(sec.pathParts.join('/')) ?? []) {
-        outlineLines.push(`  - ${form.title} *(form/poll module: \`${form.moduleType}\`, not downloaded)*`);
+        const childIdx = sectionIndexRel(child.pathParts);
+        const childUrl = sectionMoodleUrl(scan, child, baseUrl);
+        const childCount = itemsBySectionKey.get(child.pathParts.join('/'))?.length ?? 0;
+        secTableRows.push(
+          `| ↳ | [${escapeCell(formatIndexHeading(child.title, cleanup))}](${markdownRelativeLink(courseFolder, childIdx)}) | ${childCount} | [Open](${childUrl}) |`,
+        );
       }
     }
-    courseParts.push(outlineLines.join('\n'));
-    outputs.push({ relPath: courseIndexRel, content: `${courseParts.join('\n\n')}\n` });
+
+    courseParts.push(`## Sections\n\n${secTableRows.join('\n')}`);
+    outputs.push({ relPath: courseIndexRel, content: `${courseParts.join('\n\n')}\n`, isCourse: true });
   }
 
-  // Build root vault index.
-  const rootParts: string[] = ['# Moodle Archive Index'];
-  rootParts.push(`Source: ${baseUrl}\n\n_Updated: ${new Date().toISOString()}_`);
-  rootParts.push('---');
-  rootParts.push(`## Courses\n\n${courseLinks.join('\n') || '_No courses archived yet._'}`);
-  if (allAssessments.length > 0) {
-    rootParts.push(`## All Assessments, Submissions & Deadlines\n\n${renderAssessmentTable(allAssessments, '')}`);
+  // Build clean root vault index.
+  const updatedDay = new Date().toISOString().slice(0, 10);
+  const rootParts: string[] = [
+    '# Moodle Archive Index',
+    `[Open Moodle Site](${baseUrl}) · Updated \`${updatedDay}\``,
+    '---',
+  ];
+
+  if (courseTableRows.length > 0) {
+    rootParts.push(
+      `## Courses\n\n| Course | Sections | Items | Moodle |\n| --- | ---: | ---: | --- |\n${courseTableRows.join('\n')}`,
+    );
+  } else {
+    rootParts.push('## Courses\n\n_No courses archived yet._');
   }
+
+  if (assessmentsByCourse.length > 0) {
+    const blocks = assessmentsByCourse.map(
+      (grp) => `### [${grp.courseName}](${markdownRelativeLink('', grp.courseIndexRel)})\n\n${renderAssessmentTable(grp.rows, '')}`,
+    );
+    rootParts.push(`## Assessments & Deadlines\n\n${blocks.join('\n\n')}`);
+  }
+
   outputs.unshift({ relPath: ROOT_INDEX_FILENAME, content: `${rootParts.join('\n\n')}\n` });
 
   return outputs;
@@ -272,15 +439,19 @@ export async function writeObsidianIndexes(
     const absPath = toFsPath(outDir, idx.relPath, useLongPaths);
     await fs.mkdir(path.dirname(absPath), { recursive: true });
     await fs.writeFile(absPath, idx.content, 'utf8');
-    // Remove the stale legacy `_Index.md` next to the new named index (archives synced before v1.0.3).
+    // Remove stale legacy `_Index.md` next to the new named index (archives synced before v1.0.3).
     if (path.posix.basename(idx.relPath) !== LEGACY_INDEX_FILENAME) {
       const legacyRel = joinRelativePath([path.posix.dirname(idx.relPath), LEGACY_INDEX_FILENAME]);
       await fs.rm(toFsPath(outDir, legacyRel, useLongPaths), { force: true }).catch(() => undefined);
     }
-    // Remove stale standalone `_Section Summary.md` now that summaries are merged into `<Section> Index.md` (v1.0.7).
+    // Remove stale standalone `_Section Summary.md` / `_Course Summary.md` now merged into named indexes.
     if (idx.isSection) {
       const legacySummaryRel = joinRelativePath([path.posix.dirname(idx.relPath), LEGACY_SECTION_SUMMARY_FILENAME]);
       await fs.rm(toFsPath(outDir, legacySummaryRel, useLongPaths), { force: true }).catch(() => undefined);
+    }
+    if (idx.isCourse) {
+      const legacyCourseSummaryRel = joinRelativePath([path.posix.dirname(idx.relPath), LEGACY_COURSE_SUMMARY_FILENAME]);
+      await fs.rm(toFsPath(outDir, legacyCourseSummaryRel, useLongPaths), { force: true }).catch(() => undefined);
     }
   }
 }

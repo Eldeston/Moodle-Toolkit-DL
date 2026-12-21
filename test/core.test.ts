@@ -10,27 +10,45 @@ import {
   MANIFEST_FILENAME,
   MoodleClient,
   REQUEST_HISTORY_FILENAME,
+  SETTINGS_FILENAME,
   addRequestHistoryDelta,
+  applyMarkdownCleanup,
+  buildCleanLabelTitle,
   buildLinkExport,
   buildNamingPreview,
   buildObsidianIndexes,
+  cleanExistingArchive,
+  cleanHeadingTitle,
   cleanHumanErrorNoise,
+  cleanMarkdownBodyText,
   clampLogFiles,
+  computeFormatSignature,
+  createCleanZipFile,
   createRunLogger,
+  deduplicateSectionLabels,
+  describeCleanupRisks,
   detectAccessWarning,
+  encodeMarkdownPath,
   ensureUniqueRelativePath,
   extractEmbeddedAssets,
   extractResourceDownloadUrl,
+  fixGluedAcademicPrefixes,
+  formatCompactDate,
+  formatFolderSegment,
   formatLayeredFileName,
+  formatZipFilename,
   htmlToMarkdown,
   inferExtensionFromContentType,
   isDirectHtmlFileResource,
+  isExcludedFromZip,
   isPathInside,
+  isPersonalProgressFile,
   isSafeRelativePath,
   isUnexpectedHtmlResponse,
   loadCourseAudit,
   loadManifest,
   loadRequestHistory,
+  loadSavedPreferences,
   loadSiteProbeCache,
   normalizeMoodleHtmlForHash,
   parseAjaxCourseState,
@@ -38,14 +56,21 @@ import {
   parseCourseDom,
   parseEnvContent,
   readEnvConfig,
+  readableLinkLabel,
   redactText,
   redactUrl,
   safeHttpUrl,
+  sanitizeMarkdownForSharing,
   sanitizeSegment,
+  savePreferences,
   saveSiteProbeCache,
+  scanCourse,
   startGuiServer,
   syncCourses,
   toFsPath,
+  trimAtWordBoundary,
+  withMoodleSourceLink,
+  writeObsidianIndexes,
   type CourseScanResult,
 } from '../src/index.js';
 
@@ -78,6 +103,8 @@ function rawRequest(
 
 test('paths: sanitizes Windows-invalid chars, reserved names, HTML tags, and trailing dots', () => {
   assert.equal(sanitizeSegment('<span>Week 1: Intro?</span>...'), 'Week 1_ Intro_');
+  assert.equal(sanitizeSegment('02 Lecture Slide#1.pdf', { isFile: true }), '02 Lecture Slide 1.pdf');
+  assert.equal(sanitizeSegment('Note^2'), 'Note 2');
   assert.equal(sanitizeSegment('CON'), '_CON');
   assert.equal(sanitizeSegment('nul.txt', { isFile: true }), '_nul.txt');
   assert.equal(sanitizeSegment('   ..  ', { fallback: 'empty' }), 'empty');
@@ -255,7 +282,8 @@ test('downloader: dry-run leaves disk untouched and second sync skips unchanged 
 });
 
 test('server: serves GUI HTML and JSON API endpoints on loopback', async () => {
-  const srv = await startGuiServer({ port: 0, defaultUrl: 'https://moodle.example.edu' });
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-srv-test-'));
+  const srv = await startGuiServer({ port: 0, defaultUrl: 'https://moodle.example.edu', outDir: tmpDir });
   try {
     const htmlRes = await fetch(srv.url);
     assert.equal(htmlRes.status, 200);
@@ -277,6 +305,7 @@ test('server: serves GUI HTML and JSON API endpoints on loopback', async () => {
     assert.equal(logsData.logs.length > 0, true);
   } finally {
     await srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -340,8 +369,10 @@ test('naming: layers fileNameSource, indexing, course prefix, and custom templat
   assert.match(preview[0]!.path, /^AI101\/Week 1\/Lectures\/AI101 - Lecture 1 Slides\.pdf$/);
 
   // Human copy-paste noise cleaning preserves real identifiers ("Lecture 1", "2026")
+  // and protects underscores on code/data files while cleaning underscores on documents & folders.
   assert.equal(cleanHumanErrorNoise('Copy of Lecture 1 Notes (2) - copy__FINAL_final'), 'Lecture 1 Notes FINAL');
-  assert.equal(cleanHumanErrorNoise('Copy (2) of lec1_notes (1)_copy'), 'lec1_notes');
+  assert.equal(cleanHumanErrorNoise('Copy (2) of lec1_notes (1)_copy', { ext: '.ipynb' }), 'lec1_notes');
+  assert.equal(cleanHumanErrorNoise('Copy (2) of lec1_notes (1)_copy', { ext: '.pdf' }), 'lec1 notes');
   assert.equal(cleanHumanErrorNoise('Week 3 Lab 2026 [1]'), 'Week 3 Lab 2026');
   assert.equal(
     formatLayeredFileName(
@@ -357,7 +388,8 @@ test('naming: layers fileNameSource, indexing, course prefix, and custom templat
 });
 
 test('server: /api/naming/preview updates layered settings and returns sample paths', async () => {
-  const srv = await startGuiServer({ port: 0 });
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-preview-test-'));
+  const srv = await startGuiServer({ port: 0, outDir: tmpDir });
   try {
     const res = await fetch(`${srv.url}/api/naming/preview`, {
       method: 'POST',
@@ -378,6 +410,7 @@ test('server: /api/naming/preview updates layered settings and returns sample pa
     assert.match(data.preview[0]!.path, /AI101 - 01 AI101_w01_final_v2\.pdf/);
   } finally {
     await srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -494,7 +527,7 @@ test('obsidian: builds named "<Folder> Index.md" GFM hierarchy with summary, rul
         moduleType: 'assign',
         kind: 'markdown',
         title: 'Essay 1 — Instructions',
-        relativePath: '01 Week 1/Essay 1/_Assessment Instructions.md',
+        relativePath: '01 Week 1/Essay 1/Assessment Instructions.md',
         assessmentMeta: {
           submitted: true,
           submissionStatus: 'Submitted for grading',
@@ -511,7 +544,7 @@ test('obsidian: builds named "<Folder> Index.md" GFM hierarchy with summary, rul
         moduleType: 'assign',
         kind: 'markdown',
         title: 'Essay 1 — Graded Feedback',
-        relativePath: '01 Week 1/Essay 1/_Graded Feedback.md',
+        relativePath: '01 Week 1/Essay 1/Graded Feedback.md',
         assessmentMeta: {
           submitted: true,
           submissionStatus: 'Submitted for grading',
@@ -531,25 +564,31 @@ test('obsidian: builds named "<Folder> Index.md" GFM hierarchy with summary, rul
   const byPath = new Map(indexes.map((f) => [f.relPath, f.content]));
 
   const root = byPath.get('Moodle Archive Index.md') ?? '';
-  assert.match(root, /## All Assessments, Submissions & Deadlines/);
+  assert.match(root, /## Assessments & Deadlines/);
   assert.match(root, /Essay 1/);
   assert.match(root, /15 Sep 2026/);
   assert.match(root, /90 \/ 100/);
   assert.match(root, /\[AI Systems\]\(AI%20Systems\/AI%20Systems%20Index\.md\)/);
+  assert.match(root, /\[Open on Moodle\]\(https:\/\/lms\.example\.edu\/course\/view\.php\?id=1\)/);
 
   const courseIdx = byPath.get('AI Systems/AI Systems Index.md') ?? '';
   assert.match(courseIdx, /Welcome to AI Systems 2026\.\n\n---/);
-  assert.match(courseIdx, /## Course Outline/);
+  assert.match(courseIdx, /## Sections/);
+  assert.match(courseIdx, /\[Open Course on Moodle\]\(https:\/\/lms\.example\.edu\/course\/view\.php\?id=1\)/);
   assert.match(courseIdx, /\[Week 1\]\(01%20Week%201\/01%20Week%201%20Index\.md\)/);
-  assert.match(courseIdx, /\[Lecture 1\]\(01%20Week%201\/01%20Lectures\/Lecture%201\.pdf\)/);
-  assert.match(courseIdx, /- Course Feedback Poll \*\(form\/poll module: `feedback`, not downloaded\)\*/);
+  assert.match(courseIdx, /\[Lectures\]\(01%20Week%201\/01%20Lectures\/01%20Lectures%20Index\.md\)/);
+  assert.equal(courseIdx.includes('<details>'), false, 'Course index should not contain raw HTML <details> blocks');
 
   const secIdx = byPath.get('AI Systems/01 Week 1/01 Week 1 Index.md') ?? '';
+  assert.match(secIdx, /\[Open Section on Moodle\]\(https:\/\/lms\.example\.edu\/course\/view\.php\?id=1#section-1\)/);
   assert.match(secIdx, /\[Lectures\]\(01%20Lectures\/01%20Lectures%20Index\.md\)/);
+  assert.match(secIdx, /### Not Downloaded/);
   assert.match(secIdx, /- Course Feedback Poll \*\(form\/poll module: `feedback`, not downloaded\)\*/);
 
   const subIdx = byPath.get('AI Systems/01 Week 1/01 Lectures/01 Lectures Index.md') ?? '';
+  assert.match(subIdx, /\[Open Subsection on Moodle\]/);
   assert.match(subIdx, /Slides here\n\n---/);
+  assert.match(subIdx, /### Files & Slides/);
   assert.match(subIdx, /\[Lecture 1\]\(Lecture%201\.pdf\)/);
 
   // No legacy fixed-name indexes are generated any more.
@@ -650,7 +689,8 @@ test('manifest: rolling 7-day request history accumulates and prunes expired buc
 });
 
 test('server guard: rejects foreign Host (DNS rebinding), cross-origin, cross-site, and non-JSON POSTs', async () => {
-  const srv = await startGuiServer({ port: 0, defaultUrl: 'https://moodle.example.edu' });
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-guard-test-'));
+  const srv = await startGuiServer({ port: 0, defaultUrl: 'https://moodle.example.edu', outDir: tmpDir });
   try {
     const port = new URL(srv.url).port;
     const jsonPost = (headers: Record<string, string>) =>
@@ -697,6 +737,7 @@ test('server guard: rejects foreign Host (DNS rebinding), cross-origin, cross-si
     assert.equal((await rawRequest(srv.url, { path: '/', headers: { 'Sec-Fetch-Site': 'none' } })).status, 200);
   } finally {
     await srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
 
@@ -930,4 +971,1215 @@ test('scanner: parseCourseDom extracts Moodle 4.5 [data-for="sectioninfo"] summa
   assert.equal(isDirectHtmlFileResource('https://lms.example.edu/pluginfile.php/3855/mod_resource/content/1/W06.html', false), true);
   assert.equal(isDirectHtmlFileResource('https://lms.example.edu/pluginfile.php/3855/mod_resource/content/1/W06.html', true), false);
   assert.equal(isDirectHtmlFileResource('https://lms.example.edu/mod/resource/view.php?id=1874', false), false);
+});
+
+test('naming: preserves real file extension when Moodle title ends in a date or dotted tech name', () => {
+  assert.equal(
+    formatLayeredFileName({
+      courseName: 'Mobile App Dev',
+      siteTitle: 'UG Academic Calendar FEUC-UCA AY 2026-2027 - 10.10.2026',
+      originalFilename: 'UG Academic Calendar FEUC-UCA AY 2026-2027 - 10.10.2026.pdf',
+      orderIndex: 9,
+    }, { indexFiles: true }),
+    '09 UG Academic Calendar FEUC-UCA AY 2026-2027 - 10.10.2026.pdf',
+  );
+  assert.equal(
+    formatLayeredFileName({
+      courseName: 'Web Dev',
+      siteTitle: 'Week 3 - Intro to Node.js',
+      originalFilename: 'week3_node.pptx',
+    }),
+    'Week 3 - Intro to Node.js.pptx',
+  );
+  assert.equal(
+    formatLayeredFileName({
+      courseName: 'Web Dev',
+      siteTitle: 'Syllabus.pdf',
+      originalFilename: 'syllabus_final.pdf',
+    }),
+    'Syllabus.pdf',
+  );
+});
+
+test('scanner: inline folder extraction and skipKnownModules save HTTP requests while keeping indexes complete', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-opt-test-'));
+  const hits: string[] = [];
+  const mock = http.createServer((req, res) => {
+    const reqUrl = req.url ?? '/';
+    hits.push(reqUrl);
+    if (reqUrl === '/course/view.php?id=99') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <html><head><title>Opt Course</title></head><body>
+          <script>var M = { cfg: { "sesskey": "tok123" } };</script>
+          <h1>Opt Course</h1>
+          <li class="section" id="section-1" data-id="501" data-section="1">
+            <h3 class="sectionname">Week 1</h3>
+            <ul class="section">
+              <li class="activity modtype_folder" data-id="1001">
+                <a class="aalink" href="/mod/folder/view.php?id=1001"><span class="instancename">Inline Folder</span></a>
+                <div class="foldertree">
+                  <a href="/pluginfile.php/10/mod_folder/content/0/slides.pdf">slides.pdf</a>
+                </div>
+              </li>
+              <li class="activity modtype_folder" data-id="1002">
+                <a class="aalink" href="/mod/folder/view.php?id=1002"><span class="instancename">Remote Folder</span></a>
+              </li>
+              <li class="activity modtype_page" data-id="1003">
+                <a class="aalink" href="/mod/page/view.php?id=1003"><span class="instancename">Reading Page</span></a>
+              </li>
+            </ul>
+          </li>
+        </body></html>`);
+      return;
+    }
+    if (reqUrl.startsWith('/lib/ajax/service.php')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{
+        error: false,
+        data: JSON.stringify({
+          section: [{ id: 501, number: 1, title: 'Week 1', uservisible: true }],
+          cm: [
+            { id: 1001, name: 'Inline Folder', module: 'folder', url: '/mod/folder/view.php?id=1001', sectionid: 501, uservisible: true },
+            { id: 1002, name: 'Remote Folder', module: 'folder', url: '/mod/folder/view.php?id=1002', sectionid: 501, uservisible: true },
+            { id: 1003, name: 'Reading Page', module: 'page', url: '/mod/page/view.php?id=1003', sectionid: 501, uservisible: true },
+          ],
+        }),
+      }]));
+      return;
+    }
+    if (reqUrl === '/mod/folder/view.php?id=1002') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<div class="foldertree"><a href="/pluginfile.php/11/mod_folder/content/0/lab.pdf">lab.pdf</a></div>`);
+      return;
+    }
+    if (reqUrl === '/mod/page/view.php?id=1003') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`<div id="region-main"><div role="main"><p>Hello reading.</p></div></div>`);
+      return;
+    }
+    if (reqUrl.startsWith('/pluginfile.php/')) {
+      res.writeHead(200, { 'Content-Type': 'application/pdf' });
+      res.end(Buffer.from('%PDF-1.4 ok'));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(mock.address() as { port: number }).port}`;
+  try {
+    const client = new MoodleClient({ baseUrl });
+    const course = { id: 99, fullname: 'Opt Course', viewUrl: `${baseUrl}/course/view.php?id=99` };
+
+    // First scan: Inline Folder (1001) must NOT trigger a GET /mod/folder/view.php?id=1001!
+    const scan1 = await scanCourse(client, course, { outDir: tmpDir });
+    assert.equal(hits.includes('/mod/folder/view.php?id=1001'), false);
+    assert.equal(hits.includes('/mod/folder/view.php?id=1002'), true);
+    assert.equal(hits.includes('/mod/page/view.php?id=1003'), true);
+    assert.equal(scan1.items.length, 3);
+
+    const sync1 = await syncCourses(client, [scan1], { outDir: tmpDir });
+    assert.equal(sync1.downloaded, 3);
+    assert.equal(sync1.failed, 0);
+
+    // Second scan with skipKnownModules: Remote Folder (1002) and Reading Page (1003) are skipped (0 mod GETs!).
+    hits.length = 0;
+    const scan2 = await scanCourse(client, course, { outDir: tmpDir, skipKnownModules: true });
+    assert.equal(hits.some((u) => u.startsWith('/mod/')), false, `Unexpected /mod/ requests: ${hits.join(', ')}`);
+    assert.equal(scan2.items.length, 3);
+
+    // Syncing scan2 skips all 3 items cleanly with 0 errors and keeps named indexes complete.
+    const sync2 = await syncCourses(client, [scan2], { outDir: tmpDir });
+    assert.equal(sync2.skipped, 3);
+    assert.equal(sync2.failed, 0);
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('logger & obsidian: preserves cookieNames metadata and cleans legacy summary files on write', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-cleanup-test-'));
+  try {
+    const log = createRunLogger({ dir: tmpDir, label: 'meta' });
+    log.info('auth', 'login.ok', { cookieNames: ['MoodleSession'], cookieHeader: 'MoodleSession=secret123' });
+    log.close();
+    const logText = await fs.readFile(log.filePath!, 'utf8');
+    assert.match(logText, /"cookieNames":\["MoodleSession"\]/);
+    assert.doesNotMatch(logText, /secret123/);
+
+    // Place stale legacy files and verify writeObsidianIndexes removes them alongside new named indexes.
+    const courseDir = path.join(tmpDir, 'Demo Course');
+    const secDir = path.join(courseDir, '01 Week 1');
+    await fs.mkdir(secDir, { recursive: true });
+    await fs.writeFile(path.join(courseDir, '_Course Summary.md'), 'old');
+    await fs.writeFile(path.join(courseDir, '_Index.md'), 'old');
+    await fs.writeFile(path.join(secDir, '_Section Summary.md'), 'old');
+
+    const scan: CourseScanResult = {
+      course: { id: 1, fullname: 'Demo Course', viewUrl: 'https://lms.example.edu/course/view.php?id=1' },
+      source: 'ajax',
+      courseSummaryHtml: '<p>Course overview.</p>',
+      sections: [{ id: '1', number: 1, title: 'Week 1', pathParts: ['01 Week 1'], isSubsection: false, summaryHtml: '<p>Week 1 intro.</p>' }],
+      items: [],
+      warnings: [],
+      scannedAt: new Date().toISOString(),
+    };
+    const indexes = buildObsidianIndexes([scan], 'https://lms.example.edu');
+    await writeObsidianIndexes(tmpDir, indexes);
+
+    await assert.rejects(() => fs.access(path.join(courseDir, '_Course Summary.md')));
+    await assert.rejects(() => fs.access(path.join(courseDir, '_Index.md')));
+    await assert.rejects(() => fs.access(path.join(secDir, '_Section Summary.md')));
+    const courseIdx = await fs.readFile(path.join(courseDir, 'Demo Course Index.md'), 'utf8');
+    assert.match(courseIdx, /Course overview\./);
+
+    // Parentheses in folder/file names must be percent-encoded so Markdown links never terminate early.
+    const parenScan: CourseScanResult = {
+      course: { id: 2, fullname: 'Course (copy)', viewUrl: 'https://lms.example.edu/course/view.php?id=2' },
+      source: 'ajax',
+      sections: [{ id: '1', number: 1, title: 'Week 1 (PWA)', pathParts: ['01 Week 1 (PWA)'], isSubsection: false, summaryHtml: '' }],
+      items: [],
+      warnings: [],
+      scannedAt: new Date().toISOString(),
+    };
+    const parenIdx = buildObsidianIndexes([parenScan], 'https://lms.example.edu');
+    const rootMd = parenIdx.find((f) => f.relPath === 'Moodle Archive Index.md')?.content ?? '';
+    assert.match(rootMd, /Course%20%28copy%29\/Course%20%28copy%29%20Index\.md/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('naming & scanner: enhanced noise cleaning protects code/data snake_case and tidies docs, folders, labels, and URLs', () => {
+  // Documents & folders: colons -> " - ", "?" -> " - ", "·" -> " - ", underscores -> spaces, copy markers stripped.
+  assert.equal(
+    formatLayeredFileName(
+      { courseName: 'AI', siteTitle: 'AI for Creativity: Full Submission Instructions', originalFilename: 'a.pdf' },
+      { cleanHumanNoise: true },
+    ),
+    'AI for Creativity - Full Submission Instructions.pdf',
+  );
+  assert.equal(
+    formatLayeredFileName(
+      { courseName: 'AI', siteTitle: 'Week_2_Mobile_Application_Development.pptx' },
+      { cleanHumanNoise: true },
+    ),
+    'Week 2 Mobile Application Development.pptx',
+  );
+  assert.equal(
+    formatFolderSegment('Week 04 · Exploratory Data Analysis (copy)', 6, {
+      fileNameSource: 'site',
+      indexFolders: true,
+      indexFiles: false,
+      indexPadWidth: 2,
+      prefixWithCourse: false,
+      courseLabelMode: 'fullname',
+      customCourseLabel: '',
+      separator: ' - ',
+      customTemplate: '',
+      cleanHumanNoise: true,
+    }),
+    '06 Week 04 - Exploratory Data Analysis',
+  );
+  // Code & dataset files MUST preserve snake_case so notebook imports never break.
+  assert.equal(
+    formatLayeredFileName(
+      { courseName: 'AI', siteTitle: 'used_cars_data.csv' },
+      { cleanHumanNoise: true },
+    ),
+    'used_cars_data.csv',
+  );
+  assert.equal(
+    formatLayeredFileName(
+      { courseName: 'AI', siteTitle: 'W01_A_Demo_Notebook (1).ipynb' },
+      { cleanHumanNoise: true },
+    ),
+    'W01_A_Demo_Notebook.ipynb',
+  );
+
+  // Word-boundary label titles & readable raw-URL labels.
+  assert.equal(
+    buildCleanLabelTitle('<p>I4Creativity: How to submit your portfolio (deadline 9 January 2027)</p>', 'Note 1'),
+    'I4Creativity: How to submit your portfolio',
+  );
+  assert.equal(trimAtWordBoundary('Dear students, Project selection for AI for Creativity starts now', 45), 'Dear students, Project selection for AI for');
+  assert.equal(
+    readableLinkLabel('https://www.mongodb.com/try/download/compass', new URL('https://www.mongodb.com/try/download/compass')),
+    'mongodb.com - try download compass',
+  );
+});
+
+test('manifest & server: customization preferences auto-save and reload cleanly across GUI restarts', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-prefs-test-'));
+  try {
+    const srv1 = await startGuiServer({ port: 0, outDir: tmpDir });
+    try {
+      const res = await fetch(`${srv1.url}/api/naming/preview`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          naming: { cleanHumanNoise: true, indexFiles: true, separator: ' _ ' },
+          filters: { quiz: false },
+          linkFormat: 'html',
+          includeHtmlSnapshots: true,
+          concurrency: 3,
+          skipKnownModules: true,
+        }),
+      });
+      assert.equal(res.status, 200);
+    } finally {
+      await srv1.close();
+    }
+
+    const rawSettings = await fs.readFile(path.join(tmpDir, SETTINGS_FILENAME), 'utf8');
+    assert.doesNotMatch(rawSettings, /password|cookie|sesskey|http/i);
+    const loaded = await loadSavedPreferences(tmpDir);
+    assert.equal(loaded?.naming.cleanHumanNoise, true);
+    assert.equal(loaded?.naming.indexFiles, true);
+    assert.equal(loaded?.filters.quiz, false);
+    assert.equal(loaded?.linkFormat, 'html');
+    assert.equal(loaded?.includeHtmlSnapshots, true);
+    assert.equal(loaded?.concurrency, 3);
+    assert.equal(loaded?.skipKnownModules, true);
+
+    // Second server instance restores saved preferences automatically on startup.
+    const srv2 = await startGuiServer({ port: 0, outDir: tmpDir });
+    try {
+      const statusRes = await fetch(`${srv2.url}/api/status`);
+      const status = (await statusRes.json()) as {
+        naming: { cleanHumanNoise: boolean; indexFiles: boolean };
+        linkFormat: string;
+        concurrency: number;
+        skipKnownModules: boolean;
+      };
+      assert.equal(status.naming.cleanHumanNoise, true);
+      assert.equal(status.naming.indexFiles, true);
+      assert.equal(status.linkFormat, 'html');
+      assert.equal(status.concurrency, 3);
+      assert.equal(status.skipKnownModules, true);
+    } finally {
+      await srv2.close();
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('downloader: format changes upgrade/rename locally without re-downloading and purge legacy/duplicate files', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-upgrade-test-'));
+  let downloadHits = 0;
+  const mock = http.createServer((req, res) => {
+    downloadHits += 1;
+    res.writeHead(200, {
+      'Content-Type': 'application/pdf',
+      'Content-Disposition': 'attachment; filename="Week_1_Intro_Slides.pdf"',
+    });
+    res.end(Buffer.from('%PDF-1.4 same-bytes'));
+  });
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(mock.address() as { port: number }).port}`;
+  try {
+    const client = new MoodleClient({ baseUrl });
+    const makeScan = (naming: Partial<Parameters<typeof formatLayeredFileName>[1]>, linkFormat: 'url' | 'html'): CourseScanResult => {
+      const linkExp = buildLinkExport('Course Portal', 'https://example.org', linkFormat);
+      const linkName = formatLayeredFileName({ courseName: 'Demo', siteTitle: 'Course Portal', ext: `.${linkExp.ext}`, orderIndex: 2 }, naming);
+      const pdfName = formatLayeredFileName({ courseName: 'Demo', siteTitle: 'Week_1_Intro_Slides', orderIndex: 1 }, naming);
+      return {
+        course: { id: 42, fullname: 'Demo', viewUrl: `${baseUrl}/course/view.php?id=42` },
+        source: 'ajax',
+        sections: [{ id: '1', number: 1, title: 'Week 1', pathParts: ['01 Week 1'], isSubsection: false, summaryHtml: '' }],
+        items: [
+          {
+            key: 'course:42:resource:1',
+            courseId: 42,
+            courseName: 'Demo',
+            orderIndex: 1,
+            sectionPath: ['01 Week 1'],
+            moduleType: 'resource',
+            kind: 'file',
+            title: 'Week_1_Intro_Slides',
+            relativePath: `01 Week 1/${pdfName}`,
+            url: `${baseUrl}/mod/resource/view.php?id=1`,
+            filenameFromResponse: true,
+          },
+          {
+            key: 'course:42:url:2',
+            courseId: 42,
+            courseName: 'Demo',
+            orderIndex: 2,
+            sectionPath: ['01 Week 1'],
+            moduleType: 'url',
+            kind: 'link',
+            title: 'Course Portal',
+            relativePath: `01 Week 1/${linkName}`,
+            url: 'https://example.org',
+            content: linkExp.content,
+            contentHash: 'link-' + linkFormat,
+            sizeBytes: Buffer.byteLength(linkExp.content, 'utf8'),
+          },
+        ],
+        warnings: [],
+        scannedAt: new Date().toISOString(),
+      };
+    };
+
+    // Initial sync: default format (underscores kept, links as .url).
+    const initialNaming = { cleanHumanNoise: false, indexFiles: false };
+    const first = await syncCourses(client, [makeScan(initialNaming, 'url')], {
+      outDir: tmpDir,
+      naming: initialNaming,
+      linkFormat: 'url',
+    });
+    assert.equal(first.downloaded, 2);
+    assert.equal(downloadHits, 1);
+    const oldPdf = path.join(tmpDir, 'Demo', '01 Week 1', 'Week_1_Intro_Slides.pdf');
+    const oldLink = path.join(tmpDir, 'Demo', '01 Week 1', 'Course Portal.url');
+    await fs.access(oldPdf);
+    await fs.access(oldLink);
+
+    // Plant a legacy file, a byte-identical "(2)" duplicate, a DIFFERENT "(2)" file (must NOT be purged), and a user file.
+    const secDir = path.join(tmpDir, 'Demo', '01 Week 1');
+    await fs.writeFile(path.join(secDir, '_Section Summary.md'), 'legacy');
+    await fs.writeFile(path.join(secDir, '01 Week 1 Intro Slides (2).pdf'), Buffer.from('%PDF-1.4 same-bytes'));
+    await fs.writeFile(path.join(secDir, '01 Week 1 Intro Slides (3).pdf'), Buffer.from('%PDF-1.4 DIFFERENT-CONTENT'));
+    await fs.writeFile(path.join(tmpDir, 'TODO.md'), 'keep user notes');
+
+    // Change format: enable cleanHumanNoise + indexFiles + switch linkFormat to html!
+    const nextNaming = { cleanHumanNoise: true, indexFiles: true };
+    assert.notEqual(computeFormatSignature(initialNaming, 'url'), computeFormatSignature(nextNaming, 'html'));
+
+    // Dry-run detects format change and previews the local migration.
+    const dry = await syncCourses(client, [makeScan(nextNaming, 'html')], {
+      outDir: tmpDir,
+      dryRun: true,
+      naming: nextNaming,
+      linkFormat: 'html',
+    });
+    assert.equal(dry.courses[0]?.formatChanged, true);
+    assert.equal(dry.courses[0]?.migratedItems, 1);
+
+    // Sync upgrades PDF via local rename (0 extra HTTP downloads!), upgrades link .url -> .html, and purges old/duplicate files.
+    const second = await syncCourses(client, [makeScan(nextNaming, 'html')], {
+      outDir: tmpDir,
+      naming: nextNaming,
+      linkFormat: 'html',
+    });
+    assert.equal(downloadHits, 1, 'PDF must be renamed locally with 0 extra HTTP requests');
+    assert.equal(second.migrated, 1);
+    assert.equal(second.downloaded, 1); // only the newly formatted .html link
+    assert.equal(second.purged >= 2, true); // old .url + byte-identical (2) duplicate (+ legacy summary)
+
+    // Verify new files exist, old/duplicate files are gone, and distinct/user files are preserved.
+    await fs.access(path.join(secDir, '01 Week 1 Intro Slides.pdf'));
+    await fs.access(path.join(secDir, '02 Course Portal.html'));
+    await assert.rejects(() => fs.access(oldPdf));
+    await assert.rejects(() => fs.access(oldLink));
+    await assert.rejects(() => fs.access(path.join(secDir, '_Section Summary.md')));
+    await assert.rejects(() => fs.access(path.join(secDir, '01 Week 1 Intro Slides (2).pdf')));
+    await fs.access(path.join(secDir, '01 Week 1 Intro Slides (3).pdf')); // different content -> preserved!
+    await fs.access(path.join(tmpDir, 'TODO.md')); // user file -> preserved!
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('obsidian, naming & downloader: empty descriptor [!NOTE], colon-without-space cleaning, stale index purge, and empty forum omission', async () => {
+  // Colon-without-space cleaning ("Week:5 Deep Learning" -> "Week - 5 Deep Learning", preserving "23:59" -> "23-59").
+  assert.equal(cleanHumanErrorNoise('Week:5 Deep Learning', { isFolder: true }), 'Week - 5 Deep Learning');
+  assert.equal(cleanHumanErrorNoise('Week 7:Computer Vision', { isFolder: true }), 'Week 7 - Computer Vision');
+  assert.equal(cleanHumanErrorNoise('Deadline 23:59', { isFolder: true }), 'Deadline 23-59');
+
+  // Empty course/section/subsection descriptions render [!NOTE] callout blocks above ---.
+  const emptyScan: CourseScanResult = {
+    course: { id: 77, fullname: 'Empty Desc Course', viewUrl: 'https://lms.example.edu/course/view.php?id=77' },
+    source: 'ajax',
+    courseSummaryHtml: '',
+    sections: [
+      { id: '1', number: 1, title: 'Week 1', pathParts: ['01 Week 1'], isSubsection: false, summaryHtml: '' },
+      { id: '2', number: 2, title: 'Readings', pathParts: ['01 Week 1', '01 Readings'], parentId: '1', isSubsection: true, summaryHtml: '' },
+    ],
+    items: [],
+    notedForms: [{ sectionPath: ['01 Week 1'], title: 'Announcements', moduleType: 'forum', note: 'empty forum — no discussions yet' }],
+    warnings: [],
+    scannedAt: new Date().toISOString(),
+  };
+  const indexes = buildObsidianIndexes([emptyScan], 'https://lms.example.edu');
+  const byPath = new Map(indexes.map((f) => [f.relPath, f.content]));
+  assert.match(byPath.get('Empty Desc Course/Empty Desc Course Index.md') ?? '', /> \[!NOTE\]\n> \*No course description was provided on Moodle\.\*/);
+  assert.match(byPath.get('Empty Desc Course/01 Week 1/01 Week 1 Index.md') ?? '', /> \[!NOTE\]\n> \*No description was provided on Moodle for this section\.\*/);
+  assert.match(byPath.get('Empty Desc Course/01 Week 1/01 Week 1 Index.md') ?? '', /Announcements \*\(empty forum — no discussions yet\)\*/);
+  assert.match(byPath.get('Empty Desc Course/01 Week 1/01 Readings/01 Readings Index.md') ?? '', /> \[!NOTE\]\n> \*No description was provided on Moodle for this subsection\.\*/);
+
+  // Stale renamed "<Old Section> Index.md" & legacy "_Description.md" inside an old ghost folder are purged cleanly.
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-orphan-test-'));
+  try {
+    const ghostDir = path.join(tmpDir, 'Empty Desc Course', '01 Old_Week_1');
+    await fs.mkdir(ghostDir, { recursive: true });
+    await fs.writeFile(path.join(ghostDir, '01 Old_Week_1 Index.md'), '# stale');
+    await fs.writeFile(path.join(ghostDir, '_Description.md'), '# old underscore');
+
+    const client = new MoodleClient({ baseUrl: 'https://lms.example.edu' });
+    const summary = await syncCourses(client, [emptyScan], { outDir: tmpDir });
+    assert.equal(summary.purged >= 2, true);
+    await assert.rejects(() => fs.access(ghostDir), 'Ghost section folder should be pruned once stale index is purged');
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('zip: packages clean archive excluding audit/tool metadata via CLI helper and GUI endpoint', async () => {
+  assert.equal(isExcludedFromZip('_audit.json', false), true);
+  assert.equal(isExcludedFromZip('Course/_audit.json', false), true);
+  assert.equal(isExcludedFromZip('.moodle-archiver-manifest.json', false), true);
+  assert.equal(isExcludedFromZip('.obsidian/workspace.json', false), true);
+  assert.equal(isExcludedFromZip('moodle-archive-2026-12-21.zip', false), true);
+  assert.equal(isExcludedFromZip('Course/01 Week 1/Food_Data.zip', false), false);
+  assert.equal(isExcludedFromZip('Course/01 Week 1/Assessment Instructions.md', false), false);
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-zip-test-'));
+  try {
+    const outDir = path.join(tmpDir, 'courses');
+    const secDir = path.join(outDir, 'AI Course', '01 Week 1');
+    await fs.mkdir(secDir, { recursive: true });
+    await fs.mkdir(path.join(outDir, '.obsidian'), { recursive: true });
+
+    await fs.writeFile(path.join(outDir, 'Moodle Archive Index.md'), '# Archive\n');
+    await fs.writeFile(path.join(secDir, 'Notes.md'), 'Hello world from Moodle Archiver! '.repeat(20));
+    await fs.writeFile(path.join(secDir, 'Slides.pdf'), Buffer.from('%PDF-1.4 binary-slide'));
+    await fs.writeFile(path.join(outDir, 'AI Course', '_audit.json'), '{"secret":"audit"}');
+    await fs.writeFile(path.join(outDir, '.moodle-archiver-manifest.json'), '{}');
+    await fs.writeFile(path.join(outDir, '.moodle-archiver-settings.json'), '{}');
+    await fs.writeFile(path.join(outDir, '.obsidian', 'app.json'), '{}');
+
+    const zipOut = path.join(tmpDir, 'clean-export.zip');
+    const summary = await createCleanZipFile(outDir, zipOut);
+    assert.equal(summary.fileCount, 3);
+    assert.equal(summary.excludedCount >= 4, true);
+
+    const zipBuf = await fs.readFile(zipOut);
+    assert.equal(zipBuf.readUInt32LE(0), 0x04034b50); // Local file header magic PK\x03\x04
+    const zipStr = zipBuf.toString('latin1');
+    assert.match(zipStr, /Moodle Archive Index\.md/);
+    assert.match(zipStr, /AI Course\/01 Week 1\/Notes\.md/);
+    assert.match(zipStr, /AI Course\/01 Week 1\/Slides\.pdf/);
+    assert.doesNotMatch(zipStr, /_audit\.json|\.moodle-archiver-|\.obsidian/);
+
+    // Verify GUI POST /api/archive/zip streams a valid clean ZIP over loopback.
+    const srv = await startGuiServer({ port: 0, outDir });
+    try {
+      const res = await fetch(`${srv.url}/api/archive/zip`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ outDir }),
+      });
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-type'), 'application/zip');
+      const streamed = Buffer.from(await res.arrayBuffer());
+      assert.equal(streamed.readUInt32LE(0), 0x04034b50);
+      assert.doesNotMatch(streamed.toString('latin1'), /_audit\.json|\.moodle-archiver-/);
+    } finally {
+      await srv.close();
+    }
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('downloader & logger: logs explicit format-upgrade and content-update events for inline documents/notes', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-doclog-test-'));
+  const logDir = path.join(tmpDir, 'logs');
+  const outDir = path.join(tmpDir, 'courses');
+  const logger = createRunLogger({ dir: logDir, label: 'upgrade-log' });
+  try {
+    const client = new MoodleClient({ baseUrl: 'https://lms.example.edu', logger });
+    const makeNoteScan = (relPath: string, content: string, hash: string): CourseScanResult => ({
+      course: { id: 12, fullname: 'Log Course', viewUrl: 'https://lms.example.edu/course/view.php?id=12' },
+      source: 'ajax',
+      sections: [{ id: '1', number: 1, title: 'Week 1', pathParts: ['01 Week 1'], isSubsection: false, summaryHtml: '', viewUrl: 'https://lms.example.edu/course/section.php?id=1' }],
+      items: [
+        {
+          key: 'course:12:assign-instructions:5',
+          courseId: 12,
+          courseName: 'Log Course',
+          sectionPath: ['01 Week 1'],
+          moduleType: 'assign',
+          kind: 'markdown',
+          title: 'Essay 1 — Instructions',
+          relativePath: relPath,
+          content,
+          contentHash: hash,
+          sizeBytes: Buffer.byteLength(content, 'utf8'),
+        },
+      ],
+      warnings: [],
+      scannedAt: new Date().toISOString(),
+    });
+
+    // 1. Initial save -> item.saved
+    await syncCourses(client, [makeNoteScan('01 Week 1/Essay 1/_Assessment Instructions.md', '# Essay 1\nv1\n', 'h1')], { outDir });
+
+    // 2. Content update at same path -> item.updated
+    const events2: string[] = [];
+    await syncCourses(client, [makeNoteScan('01 Week 1/Essay 1/_Assessment Instructions.md', '# Essay 1\nv2\n', 'h2')], {
+      outDir,
+      onProgress: (ev) => { if (ev.changeKind) events2.push(ev.changeKind); },
+    });
+    assert.deepEqual(events2, ['updated']);
+
+    // 3. Naming/format upgrade to non-underscore filename -> item.format-upgraded (logged explicitly with from -> to)
+    const events3: Array<{ kind?: string; prev?: string; next?: string }> = [];
+    await syncCourses(client, [makeNoteScan('01 Week 1/Essay 1/Assessment Instructions.md', '# Essay 1\nv3\n', 'h3')], {
+      outDir,
+      onProgress: (ev) => {
+        if (ev.changeKind) events3.push({ kind: ev.changeKind, prev: ev.previousPath, next: ev.savedPath });
+      },
+    });
+    assert.equal(events3[0]?.kind, 'format-upgraded');
+    assert.match(events3[0]?.prev ?? '', /_Assessment Instructions\.md$/);
+    assert.match(events3[0]?.next ?? '', /\/Assessment Instructions\.md$/);
+
+    logger.close();
+    const logContent = await fs.readFile(logger.filePath!, 'utf8');
+    assert.match(logContent, /"event":"item\.saved"/);
+    assert.match(logContent, /"event":"item\.updated"/);
+    assert.match(logContent, /"event":"item\.format-upgraded"/);
+    assert.match(logContent, /_Assessment Instructions\.md/);
+  } finally {
+    logger.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('zip: formats custom date-aware ZIP names and excludes personal progress while preserving deadlines', async () => {
+  const fixedNow = new Date(2026, 11, 21, 9, 5); // 2026-12-21 09:05
+  assert.equal(formatZipFilename('', { now: fixedNow }), 'Moodle-Archive-2026-12-21.zip');
+  assert.equal(formatZipFilename('For Fab', { now: fixedNow }), 'For Fab-2026-12-21.zip');
+  assert.equal(formatZipFilename('{course}-{date}', { courseFolders: ['AI Systems'], now: fixedNow }), 'AI Systems-2026-12-21.zip');
+  assert.equal(formatZipFilename('Snapshot-{datetime}', { now: fixedNow }), 'Snapshot-2026-12-21_0905.zip');
+  assert.equal(formatCompactDate('Tuesday, 10 November 2026, 2:59 PM'), '10 Nov 2026, 2:59 PM');
+
+  assert.equal(isPersonalProgressFile('AI/01 Week 1/Essay/Graded Feedback.md'), true);
+  assert.equal(isPersonalProgressFile('AI/01 Week 1/Essay/Feedback/marked.pdf'), true);
+  assert.equal(isPersonalProgressFile('AI/01 Week 1/Quiz 1/Attempt 1.html'), true);
+  assert.equal(isPersonalProgressFile('AI/01 Week 1/Essay/Assessment Instructions.md'), false);
+  assert.equal(isPersonalProgressFile('AI/01 Week 1/Essay/Brief/brief.pdf'), false);
+
+  const sanitizedInstr = sanitizeMarkdownForSharing(
+    'AI/01 Week 1/Essay/Assessment Instructions.md',
+    [
+      '# Essay 1',
+      '## Deadlines',
+      '- **Opened:** Tuesday, 10 November 2026, 12:00 AM',
+      '- **Due:** Friday, 15 January 2027, 12:00 AM',
+      '- **Time remaining:** Assignment was submitted 5 days 7 hours early',
+      '- **Last modified:** Wednesday, 11 November 2026, 4:00 PM',
+      '## Instructions',
+      'Write a 2000-word essay.',
+    ].join('\n'),
+  );
+  assert.match(sanitizedInstr, /\*\*Due:\*\* Friday, 15 January 2027/);
+  assert.match(sanitizedInstr, /\*\*Opened:\*\*/);
+  assert.doesNotMatch(sanitizedInstr, /Time remaining|submitted 5 days|Last modified/i);
+
+  const sanitizedIdx = sanitizeMarkdownForSharing(
+    'AI/AI Index.md',
+    [
+      '## Assessments & Deadlines',
+      '',
+      '| Assessment | Due | Status | Grade | Files |',
+      '| --- | --- | --- | --- | --- |',
+      '| Essay 1 | 15 Jan 2027 | Submitted | 95 / 100 | [Instructions](01/Assessment%20Instructions.md) · [Feedback](01/Graded%20Feedback.md) |',
+      '- [Essay 1 — Instructions](01/Assessment%20Instructions.md)',
+      '- [Essay 1 — Graded Feedback](01/Graded%20Feedback.md)',
+    ].join('\n'),
+  );
+  assert.match(sanitizedIdx, /\| Assessment \| Due \| Files \|/);
+  assert.match(sanitizedIdx, /\| Essay 1 \| 15 Jan 2027 \| \[Instructions\]\(01\/Assessment%20Instructions\.md\) \|/);
+  assert.doesNotMatch(sanitizedIdx, /Submitted|95 \/ 100|Graded%20Feedback\.md/);
+
+  // End-to-end ZIP export with excludePersonal: true leaves local disk untouched and strips personal files in ZIP.
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-share-zip-'));
+  try {
+    const outDir = path.join(tmpDir, 'courses');
+    const assignDir = path.join(outDir, 'AI', '01 Week 1', '01 Essay');
+    await fs.mkdir(path.join(assignDir, 'Feedback'), { recursive: true });
+    await fs.writeFile(
+      path.join(assignDir, 'Assessment Instructions.md'),
+      '# Essay\n- **Due:** 15 Jan 2027\n- **Time remaining:** Assignment was submitted 2 days early\n',
+    );
+    await fs.writeFile(path.join(assignDir, 'Graded Feedback.md'), '# Feedback\nGrade: 98/100\n');
+    await fs.writeFile(path.join(assignDir, 'Feedback', 'annotated.pdf'), Buffer.from('%PDF-1.4 secret-grade'));
+
+    const zipOut = path.join(tmpDir, 'share-safe.zip');
+    const summary = await createCleanZipFile(outDir, zipOut, { excludePersonal: true });
+    assert.equal(summary.fileCount, 1); // only Assessment Instructions.md
+    assert.equal(summary.excludedCount >= 2, true);
+    assert.equal(summary.sanitizedCount, 1);
+
+    // Local disk files MUST remain untouched.
+    await fs.access(path.join(assignDir, 'Graded Feedback.md'));
+    const localInstr = await fs.readFile(path.join(assignDir, 'Assessment Instructions.md'), 'utf8');
+    assert.match(localInstr, /submitted 2 days early/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('obsidian & html: encodeMarkdownPath round-trips through decodeURI (Obsidian Graph View) and withMoodleSourceLink adds source links', async () => {
+  // Obsidian resolves Markdown links via decodeURI(), which does NOT decode %26 (&) or %2C (,).
+  const cases = [
+    '00 General/07 Academic Research & Journals.md',
+    '02 Announcements/01 I4Creativity - How to submit your portfolio (deadline 9 January 2027, 23-59).md',
+    '02 Section 1 - Portfolio & Research Skills/01 Notes + Summary.md',
+  ];
+  for (const raw of cases) {
+    const encoded = encodeMarkdownPath(raw);
+    assert.equal(encoded.includes(' '), false, `spaces must be encoded: ${encoded}`);
+    assert.equal(encoded.includes('%26'), false, `& must stay literal for Obsidian decodeURI: ${encoded}`);
+    assert.equal(encoded.includes('%2C'), false, `, must stay literal for Obsidian decodeURI: ${encoded}`);
+    assert.equal(decodeURI(encoded), raw, `decodeURI must recover exact path: ${encoded}`);
+    assert.equal(decodeURIComponent(encoded), raw, `decodeURIComponent must also recover exact path: ${encoded}`);
+  }
+
+  // withMoodleSourceLink inserts link cleanly under # Heading and avoids duplicates.
+  const linked = withMoodleSourceLink('# Research & Journals\n\n- Google Scholar\n', 'https://lms.example.edu/mod/page/view.php?id=7', 'Open Page on Moodle');
+  assert.match(linked, /^# Research & Journals\n\n\[Open Page on Moodle\]\(https:\/\/lms\.example\.edu\/mod\/page\/view\.php\?id=7\)\n\n---\n\n- Google Scholar/);
+  assert.equal(withMoodleSourceLink(linked, 'https://lms.example.edu/mod/page/view.php?id=7', 'Open Page on Moodle'), linked);
+
+  // Forum export deduplicates repeated discussion title headings/authors and links back to Moodle.
+  const mock = http.createServer((req, res) => {
+    if (req.url === '/course/view.php?id=55') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<html><body><script>var M={cfg:{"sesskey":"sk"}};</script><h1>Forum Test</h1></body></html>');
+      return;
+    }
+    if (req.url?.startsWith('/lib/ajax/service.php')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{
+        error: false,
+        data: JSON.stringify({
+          section: [{ id: 1, number: 0, title: 'General', uservisible: true }],
+          cm: [{ id: 10, name: 'Announcements', module: 'forum', url: '/mod/forum/view.php?id=10', sectionid: 1, uservisible: true }],
+        }),
+      }]));
+      return;
+    }
+    if (req.url === '/mod/forum/view.php?id=10') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end('<div id="region-main"><a href="/mod/forum/discuss.php?d=45">How to submit (deadline 9 Jan, 23:59)</a></div>');
+      return;
+    }
+    if (req.url === '/mod/forum/discuss.php?d=45') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`
+        <article class="forum-post-container">
+          <div data-region-content="forum-post-core-subject">How to submit (deadline 9 Jan, 23:59)</div>
+          <a href="/user/view.php?id=2">Dr. Smith</a>
+          <div data-region-content="forum-post-core-body">
+            <h3>How to submit (deadline 9 Jan, 23:59)</h3>
+            <p>by <a href="/user/view.php?id=2">Dr. Smith</a> - Sunday</p>
+            <p>Submit via Turnitin.</p>
+          </div>
+        </article>`);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(mock.address() as { port: number }).port}`;
+  try {
+    const client = new MoodleClient({ baseUrl });
+    const scan = await scanCourse(client, { id: 55, fullname: 'Forum Test', viewUrl: `${baseUrl}/course/view.php?id=55` });
+    const postItem = scan.items.find((it) => it.key === 'course:55:forum:10:d-45:md');
+    assert.ok(postItem?.content);
+    // Title heading appears only ONCE (no triple H1/H2/H3), includes Moodle link, and keeps post body.
+    const headingHits = postItem.content.match(/How to submit \(deadline 9 Jan, 23:59\)/g) ?? [];
+    assert.equal(headingHits.length, 1);
+    assert.match(postItem.content, /\[Open Discussion on Moodle\]\(/);
+    assert.match(postItem.content, /Submit via Turnitin/);
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+  }
+});
+
+test('cleanup: Markdown body, heading underscores, and glued prefixes stay safe around code, hard breaks & camelCase', () => {
+  // 1. Markdown body cleanup
+  const dirtyMd = [
+    '# 1\\. Week 02_Python_for_Creatives',
+    '',
+    '**Dr. Smith**  ',
+    'Lecturer ',
+    '   ',
+    '-   **1\\. Task 1** — read\u00A0this',
+    '-   Inline code `foo\u00A0bar  **1\\. x**` stays untouched',
+    '',
+    '```python',
+    'x = "a\u00A0b"   ',
+    '# 1\\. keep_me_inside_code',
+    '```',
+    '',
+    '',
+    '',
+    'Done.',
+  ].join('\n');
+
+  const cleanedBody = cleanMarkdownBodyText(dirtyMd);
+  assert.match(cleanedBody, /^# 1\. Week 02_Python_for_Creatives\n/);
+  assert.match(cleanedBody, /\*\*Dr\. Smith\*\*  \nLecturer\n/); // 2-space hard break preserved, stray single space dropped
+  assert.match(cleanedBody, /- \*\*1\. Task 1\*\* — read this\n/); // loose list & NBSP & escaped dot cleaned
+  assert.match(cleanedBody, /`foo\u00A0bar  \*\*1\\\. x\*\*`/); // inline code untouched
+  assert.match(cleanedBody, /x = "a\u00A0b"   \n# 1\\\. keep_me_inside_code/); // fenced block untouched
+  assert.equal(/\n{3,}/.test(cleanedBody), false);
+
+  // 2. Heading underscores cleanup
+  assert.equal(cleanHeadingTitle('00_Start_Here'), '00 Start Here');
+  assert.equal(cleanHeadingTitle('Week 02_Python_for_Creatives'), 'Week 02 Python for Creatives');
+  assert.equal(cleanHeadingTitle('Using Uber_Data.csv and `my_var`'), 'Using Uber_Data.csv and `my_var`');
+  assert.equal(cleanHeadingTitle('See https://example.com/a_b_c'), 'See https://example.com/a_b_c');
+
+  // 3. Narrow glued academic prefixes (never splits camelCase)
+  assert.equal(fixGluedAcademicPrefixes('Week 01What is AI'), 'Week 01 What is AI');
+  assert.equal(fixGluedAcademicPrefixes('Module 3Overview'), 'Module 3 Overview');
+  assert.equal(fixGluedAcademicPrefixes('iPhone macOS useState IndexedDB andMachine'), 'iPhone macOS useState IndexedDB andMachine');
+
+  // Combined opt-in helper leaves untouched when all flags are false.
+  assert.equal(applyMarkdownCleanup(dirtyMd, { cleanMarkdownBody: false, cleanHeadingUnderscores: false, cleanGluedPrefixes: false }), dirtyMd);
+});
+
+test('cleanup: deduplicateSectionLabels suppresses high-similarity Label duplicates but protects unique URLs and short notes', () => {
+  const sharedText =
+    'Please remember to submit your portfolio through the Turnitin submission portal before the final deadline. ' +
+    'Include your reflective report, Jupyter notebooks, dataset notes, and visual showcase slides in a single ZIP archive. ' +
+    'Late submissions without approved mitigation will incur standard university penalties.';
+
+  const forumItem = {
+    key: 'course:1:forum:10:d-1:md',
+    courseId: 1,
+    courseName: 'AI',
+    sectionPath: ['00 Welcome'],
+    moduleType: 'forum' as const,
+    kind: 'markdown' as const,
+    title: 'Announcements — Portfolio',
+    relativePath: '00 Welcome/02 Announcements/Portfolio.md',
+    url: 'https://lms.example.edu/mod/forum/discuss.php?d=1',
+    content: `# Portfolio\n\n[Open Discussion on Moodle](https://lms.example.edu/mod/forum/discuss.php?d=1)\n\n---\n\n*By Dr. Smith*\n\n${sharedText}\n\nSee https://portal.example.edu/submit\n`,
+  };
+  const dupLabel = {
+    key: 'course:1:label:20',
+    courseId: 1,
+    courseName: 'AI',
+    sectionPath: ['00 Welcome'],
+    moduleType: 'label' as const,
+    kind: 'markdown' as const,
+    title: 'How to submit portfolio',
+    relativePath: '00 Welcome/Notes/How to submit portfolio.md',
+    url: 'https://lms.example.edu/course/view.php?id=1#section-0',
+    content: `[Open Section on Moodle](https://lms.example.edu/course/view.php?id=1#section-0)\n\n---\n\nbBy Dr. Smith\n\n${sharedText}\n\nSee https://portal.example.edu/submit\n`,
+  };
+  const labelWithUniqueLink = {
+    ...dupLabel,
+    key: 'course:1:label:21',
+    title: 'Portfolio with extra rubric link',
+    content: `${dupLabel.content}\nBonus rubric: https://rubric.example.edu/extra\n`,
+  };
+  const shortLabel = {
+    ...dupLabel,
+    key: 'course:1:label:22',
+    title: 'Short reminder',
+    content: '[Open Section on Moodle](https://lms.example.edu/course/view.php?id=1#section-0)\n\n---\n\nSubmit your portfolio on Turnitin.\n',
+  };
+
+  const noted: Array<{ sectionPath: string[]; title: string; moduleType: string; note?: string }> = [];
+  const res = deduplicateSectionLabels([forumItem, dupLabel, labelWithUniqueLink, shortLabel], noted);
+  assert.equal(res.suppressed, 1);
+  assert.equal(res.items.some((i) => i.key === 'course:1:label:20'), false);
+  assert.equal(res.items.some((i) => i.key === 'course:1:label:21'), true, 'label with unique URL must be kept');
+  assert.equal(res.items.some((i) => i.key === 'course:1:label:22'), true, 'short label must be kept');
+  assert.equal(noted.length, 1);
+  assert.match(noted[0]!.note ?? '', /duplicate of forum post/i);
+});
+
+test('cleanup: markDuplicates badges read-only by default; dedupeFiles keeps earliest section, protects code/data, and restores locally when disabled', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-dedupe-test-'));
+  const pdfBytes = Buffer.from('%PDF-1.4 identical-lecture-slides-content-for-dedupe-test');
+  const csvBytes = Buffer.from('col1,col2\n1,2\n3,4\n5,6\n');
+  let pdfFetches = 0;
+
+  const mock = http.createServer((req, res) => {
+    if (req.url?.includes('slides')) {
+      pdfFetches += 1;
+      res.writeHead(200, { 'Content-Type': 'application/pdf' });
+      res.end(pdfBytes);
+      return;
+    }
+    if (req.url?.includes('data.csv')) {
+      res.writeHead(200, { 'Content-Type': 'text/csv' });
+      res.end(csvBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(mock.address() as { port: number }).port}`;
+
+  try {
+    const client = new MoodleClient({ baseUrl });
+    const scan: CourseScanResult = {
+      course: { id: 88, fullname: 'Dedupe Course', viewUrl: `${baseUrl}/course/view.php?id=88` },
+      source: 'ajax',
+      sections: [
+        { id: '1', number: 1, title: 'Week 01', pathParts: ['01 Week 01'], isSubsection: false, summaryHtml: '' },
+        { id: '2', number: 2, title: 'Week 02', pathParts: ['02 Week 02'], isSubsection: false, summaryHtml: '' },
+      ],
+      items: [
+        {
+          key: 'course:88:res:1',
+          courseId: 88,
+          courseName: 'Dedupe Course',
+          orderIndex: 1,
+          sectionPath: ['01 Week 01'],
+          moduleType: 'resource',
+          kind: 'file',
+          title: 'Lecture Slides',
+          relativePath: '01 Week 01/Slides.pdf',
+          url: `${baseUrl}/pluginfile.php/1/slides1.pdf`,
+        },
+        {
+          key: 'course:88:res:2',
+          courseId: 88,
+          courseName: 'Dedupe Course',
+          orderIndex: 1,
+          sectionPath: ['02 Week 02'],
+          moduleType: 'resource',
+          kind: 'file',
+          title: 'Lecture Slides Copy',
+          relativePath: '02 Week 02/Slides.pdf',
+          url: `${baseUrl}/pluginfile.php/2/slides2.pdf`,
+        },
+        {
+          key: 'course:88:csv:1',
+          courseId: 88,
+          courseName: 'Dedupe Course',
+          orderIndex: 2,
+          sectionPath: ['01 Week 01'],
+          moduleType: 'resource',
+          kind: 'file',
+          title: 'Uber Data',
+          relativePath: '01 Week 01/Uber_Data.csv',
+          url: `${baseUrl}/pluginfile.php/1/data.csv`,
+        },
+        {
+          key: 'course:88:csv:2',
+          courseId: 88,
+          courseName: 'Dedupe Course',
+          orderIndex: 2,
+          sectionPath: ['02 Week 02'],
+          moduleType: 'resource',
+          kind: 'file',
+          title: 'Uber Data Copy',
+          relativePath: '02 Week 02/Uber_Data.csv',
+          url: `${baseUrl}/pluginfile.php/2/data.csv`,
+        },
+      ],
+      warnings: [],
+      scannedAt: new Date().toISOString(),
+    };
+
+    // Pass 1: Default settings (markDuplicates: true, dedupeFiles: false) -> keeps all 4 files, adds read-only notes.
+    const r1 = await syncCourses(client, [scan], { outDir: tmpDir });
+    assert.equal(r1.downloaded, 4);
+    assert.equal(r1.deduplicated, 0);
+    await fs.access(path.join(tmpDir, 'Dedupe Course', '01 Week 01', 'Slides.pdf'));
+    await fs.access(path.join(tmpDir, 'Dedupe Course', '02 Week 02', 'Slides.pdf'));
+    const w2Idx1 = await fs.readFile(path.join(tmpDir, 'Dedupe Course', '02 Week 02', '02 Week 02 Index.md'), 'utf8');
+    assert.match(w2Idx1, /\[Lecture Slides Copy\]\(Slides\.pdf\) \*\(same file as 01 Week 01\)\*/);
+    assert.match(w2Idx1, /\[Uber Data Copy\]\(Uber_Data\.csv\) \*\(same file as 01 Week 01\)\*/);
+
+    // Pass 2: Turn dedupeFiles ON -> keeps Week 01 Slides.pdf, removes Week 02 Slides.pdf, PROTECTS Uber_Data.csv!
+    const r2 = await syncCourses(client, [scan], { outDir: tmpDir, cleanup: { dedupeFiles: true, markDuplicates: true } });
+    assert.equal(r2.deduplicated, 1);
+    await fs.access(path.join(tmpDir, 'Dedupe Course', '01 Week 01', 'Slides.pdf'));
+    await assert.rejects(fs.access(path.join(tmpDir, 'Dedupe Course', '02 Week 02', 'Slides.pdf')));
+    await fs.access(path.join(tmpDir, 'Dedupe Course', '02 Week 02', 'Uber_Data.csv')); // code/data protected!
+    const w2Idx2 = await fs.readFile(path.join(tmpDir, 'Dedupe Course', '02 Week 02', '02 Week 02 Index.md'), 'utf8');
+    assert.match(w2Idx2, /\[Lecture Slides Copy\]\(\.\.\/01%20Week%2001\/Slides\.pdf\) \*\(linked to 01 Week 01\)\*/);
+    assert.match(w2Idx2, /\[Uber Data Copy\]\(Uber_Data\.csv\) \*\(same file as 01 Week 01\)\*/);
+
+    // Pass 3: Re-sync with dedupeFiles still ON -> 0 HTTP fetches, link remains intact.
+    const fetchesBeforePass3 = pdfFetches;
+    const r3 = await syncCourses(client, [scan], { outDir: tmpDir, cleanup: { dedupeFiles: true, markDuplicates: true } });
+    assert.equal(pdfFetches, fetchesBeforePass3);
+    assert.equal(r3.skipped, 4);
+
+    // Pass 4: Turn dedupeFiles OFF -> restores Week 02/Slides.pdf locally from Week 01 with 0 HTTP fetches!
+    const r4 = await syncCourses(client, [scan], { outDir: tmpDir, cleanup: { dedupeFiles: false, markDuplicates: true } });
+    assert.equal(pdfFetches, fetchesBeforePass3);
+    assert.equal(r4.migrated, 1);
+    await fs.access(path.join(tmpDir, 'Dedupe Course', '02 Week 02', 'Slides.pdf'));
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('cleanup: SavedPreferences and GUI server persist all 6 cleanup settings with safe defaults', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-cleanup-prefs-'));
+  const srv = await startGuiServer({ port: 0, defaultUrl: 'https://moodle.example.edu', outDir: tmpDir });
+  try {
+    const s1 = await fetch(`${srv.url}/api/status`).then((r) => r.json()) as { cleanup: Record<string, boolean> };
+    assert.equal(s1.cleanup.markDuplicates, true);
+    assert.equal(s1.cleanup.cleanMarkdownBody, false);
+    assert.equal(s1.cleanup.cleanHeadingUnderscores, false);
+    assert.equal(s1.cleanup.cleanGluedPrefixes, false);
+    assert.equal(s1.cleanup.dedupeFiles, false);
+    assert.equal(s1.cleanup.dedupeSectionLabels, false);
+
+    const upd = await fetch(`${srv.url}/api/naming/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        cleanup: { cleanMarkdownBody: true, cleanGluedPrefixes: true, dedupeFiles: true },
+      }),
+    }).then((r) => r.json()) as { cleanup: Record<string, boolean>; preview: Array<{ path: string }> };
+    assert.equal(upd.cleanup.markDuplicates, true);
+    assert.equal(upd.cleanup.cleanMarkdownBody, true);
+    assert.equal(upd.cleanup.cleanGluedPrefixes, true);
+    assert.equal(upd.cleanup.dedupeFiles, true);
+    assert.match(upd.preview[2]?.path ?? '', /01 Week 01 What is AI/);
+
+    const loaded = await loadSavedPreferences(tmpDir);
+    assert.equal(loaded?.cleanup.cleanMarkdownBody, true);
+    assert.equal(loaded?.cleanup.cleanGluedPrefixes, true);
+    assert.equal(loaded?.cleanup.dedupeFiles, true);
+    assert.equal(loaded?.cleanup.markDuplicates, true);
+  } finally {
+    await srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('cleanup: cleanExistingArchive cleans Markdown, renames glued prefixes + updates index links, dedupes non-code files & reports kept copy offline', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-offline-cleanup-'));
+  try {
+    const courseDir = path.join(tmpDir, 'AI Course');
+    const sec1 = path.join(courseDir, '01 Week 01What is AI');
+    const sec2 = path.join(courseDir, '02 Week 02');
+    await fs.mkdir(sec1, { recursive: true });
+    await fs.mkdir(sec2, { recursive: true });
+
+    const dupPdf = Buffer.from('%PDF-1.4 shared-slides-payload-for-offline-cleanup');
+    const dupCsv = Buffer.from('a,b\n1,2\n3,4\n');
+    await fs.writeFile(path.join(sec1, 'Slides.pdf'), dupPdf);
+    await fs.writeFile(path.join(sec2, 'Slides.pdf'), dupPdf);
+    await fs.writeFile(path.join(sec1, 'data_set.csv'), dupCsv);
+    await fs.writeFile(path.join(sec2, 'data_set.csv'), dupCsv);
+    await fs.writeFile(
+      path.join(sec1, '01 Week 01What is AI Index.md'),
+      '# Week 01What_is_AI\n\n-   **1\\. Intro** — read\u00A0notes\n- [Slides](Slides.pdf)\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(sec2, '02 Week 02 Index.md'),
+      '# Week 02_Overview\n\n- [Slides](Slides.pdf)\n- [Data](data_set.csv)\n',
+      'utf8',
+    );
+
+    // Risk descriptions list every active opt-in formatting & cleanup option.
+    const risks = describeCleanupRisks({ cleanMarkdownBody: true, dedupeFiles: true }, { cleanHumanNoise: true });
+    assert.equal(risks.length, 3);
+
+    // Add a messy non-code filename to verify offline cleanHumanNoise formatting + index link rewrite.
+    await fs.writeFile(path.join(sec1, 'Copy of Week_1_Notes (2).pdf'), Buffer.from('unique-notes-pdf'));
+    await fs.appendFile(path.join(sec1, '01 Week 01What is AI Index.md'), '- [Notes](Copy%20of%20Week_1_Notes%20%282%29.pdf)\n', 'utf8');
+
+    // Dry-run preview leaves disk untouched.
+    const preview = await cleanExistingArchive(tmpDir, {
+      dryRun: true,
+      naming: { cleanHumanNoise: true },
+      cleanup: { cleanMarkdownBody: true, cleanHeadingUnderscores: true, cleanGluedPrefixes: true, dedupeFiles: true },
+    });
+    assert.equal(preview.renamed, 2); // glued folder + messy PDF
+    assert.equal(preview.deduplicated, 1);
+    await fs.access(path.join(sec1, 'Slides.pdf'));
+    await fs.access(path.join(sec2, 'Slides.pdf'));
+
+    // Apply offline formatting & cleanup.
+    const applied = await cleanExistingArchive(tmpDir, {
+      naming: { cleanHumanNoise: true },
+      cleanup: { cleanMarkdownBody: true, cleanHeadingUnderscores: true, cleanGluedPrefixes: true, dedupeFiles: true },
+    });
+    assert.equal(applied.renamed, 2);
+    assert.equal(applied.deduplicated, 1);
+    assert.equal(applied.markdownCleaned >= 2, true);
+    assert.equal(applied.duplicateGroups.length, 2); // Slides.pdf (deduplicated) + data_set.csv (marked/protected)
+    assert.equal(
+      applied.duplicateGroups.some((g) => g.kept === 'AI Course/01 Week 01 What is AI/Slides.pdf' && g.action === 'deduplicated'),
+      true,
+    );
+
+    // Glued folder + messy PDF + index were renamed cleanly, Markdown cleaned, PDF deduped, CSV protected.
+    const renamedSec1 = path.join(courseDir, '01 Week 01 What is AI');
+    await fs.access(path.join(renamedSec1, 'Week 1 Notes.pdf'));
+    const sec1Idx = await fs.readFile(path.join(renamedSec1, '01 Week 01 What is AI Index.md'), 'utf8');
+    assert.match(sec1Idx, /^# Week 01 What is AI\n/);
+    assert.match(sec1Idx, /- \*\*1\. Intro\*\* — read notes/);
+    assert.match(sec1Idx, /\[Notes\]\(Week%201%20Notes\.pdf\)/);
+
+    await assert.rejects(fs.access(path.join(sec2, 'Slides.pdf')));
+    await fs.access(path.join(sec2, 'data_set.csv'));
+    const sec2Idx = await fs.readFile(path.join(sec2, '02 Week 02 Index.md'), 'utf8');
+    assert.match(sec2Idx, /^# Week 02 Overview\n/);
+    assert.match(sec2Idx, /\[Slides\]\(\.\.\/01%20Week%2001%20What%20is%20AI\/Slides\.pdf\) \*\(linked to 01 Week 01 What is AI\)\*/);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('downloader: optional maxFileSizeMb skips oversized files cleanly, tracks updated vs new separately, and reports kept duplicates', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-cap-updated-'));
+  const bigBuf = Buffer.alloc(150_000, 0x41); // ~0.14 MiB
+  const smallBuf = Buffer.from('small-ok-file');
+
+  const mock = http.createServer((req, res) => {
+    if (req.url === '/big-header.bin') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(bigBuf.byteLength) });
+      res.end(bigBuf);
+      return;
+    }
+    if (req.url === '/big-chunked.bin') {
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' }); // chunked, no Content-Length
+      res.write(bigBuf.subarray(0, 60_000));
+      res.end(bigBuf.subarray(60_000));
+      return;
+    }
+    if (req.url === '/small.pdf') {
+      res.writeHead(200, { 'Content-Type': 'application/pdf' });
+      res.end(smallBuf);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', () => resolve()));
+  const baseUrl = `http://127.0.0.1:${(mock.address() as { port: number }).port}`;
+
+  try {
+    const client = new MoodleClient({ baseUrl });
+    const makeScan = (noteBody: string): CourseScanResult => ({
+      course: { id: 91, fullname: 'Cap Test', viewUrl: `${baseUrl}/course/view.php?id=91` },
+      source: 'ajax',
+      sections: [{ id: '1', number: 1, title: 'Week 1', pathParts: ['01 Week 1'], isSubsection: false, summaryHtml: '' }],
+      items: [
+        {
+          key: 'course:91:big1',
+          courseId: 91,
+          courseName: 'Cap Test',
+          sectionPath: ['01 Week 1'],
+          moduleType: 'resource',
+          kind: 'file',
+          title: 'Big Video (Header)',
+          relativePath: '01 Week 1/BigHeader.bin',
+          url: `${baseUrl}/big-header.bin`,
+        },
+        {
+          key: 'course:91:big2',
+          courseId: 91,
+          courseName: 'Cap Test',
+          sectionPath: ['01 Week 1'],
+          moduleType: 'resource',
+          kind: 'file',
+          title: 'Big Video (Chunked)',
+          relativePath: '01 Week 1/BigChunked.bin',
+          url: `${baseUrl}/big-chunked.bin`,
+        },
+        {
+          key: 'course:91:small',
+          courseId: 91,
+          courseName: 'Cap Test',
+          sectionPath: ['01 Week 1'],
+          moduleType: 'resource',
+          kind: 'file',
+          title: 'Small PDF',
+          relativePath: '01 Week 1/Small.pdf',
+          url: `${baseUrl}/small.pdf`,
+        },
+        {
+          key: 'course:91:note',
+          courseId: 91,
+          courseName: 'Cap Test',
+          sectionPath: ['01 Week 1'],
+          moduleType: 'label',
+          kind: 'markdown',
+          title: 'Note',
+          relativePath: '01 Week 1/Notes/Note.md',
+          content: noteBody,
+          contentHash: `h-${noteBody}`,
+          sizeBytes: Buffer.byteLength(noteBody, 'utf8'),
+        },
+      ],
+      warnings: [],
+      scannedAt: new Date().toISOString(),
+    });
+
+    // Limit to 0.05 MiB (~52 KiB) -> both 150 KiB files skipped cleanly, small PDF + note saved as new.
+    const r1 = await syncCourses(client, [makeScan('# Note v1\n')], { outDir: tmpDir, maxFileSizeMb: 0.05 });
+    assert.equal(r1.failed, 0);
+    assert.equal(r1.skippedLarge, 2);
+    assert.equal(r1.downloaded, 2);
+    assert.equal(r1.updated, 0);
+    await fs.access(path.join(tmpDir, 'Cap Test', '01 Week 1', 'Small.pdf'));
+    await assert.rejects(fs.access(path.join(tmpDir, 'Cap Test', '01 Week 1', 'BigHeader.bin')));
+    await assert.rejects(fs.access(path.join(tmpDir, 'Cap Test', '01 Week 1', 'BigChunked.bin')));
+
+    // Update note content -> tracks updated === 1 separately from new!
+    let sawUpdatedProgress = false;
+    const r2 = await syncCourses(client, [makeScan('# Note v2 updated\n')], {
+      outDir: tmpDir,
+      maxFileSizeMb: 0.05,
+      onProgress: (ev) => {
+        if ((ev.updatedCount ?? 0) >= 1) sawUpdatedProgress = true;
+      },
+    });
+    assert.equal(r2.downloaded, 1);
+    assert.equal(r2.updated, 1);
+    assert.equal(sawUpdatedProgress, true);
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('server: POST /api/archive/cleanup runs offline and /api/naming/preview persists maxFileSizeMb', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-srv-cleanup-'));
+  const srv = await startGuiServer({ port: 0, defaultUrl: 'https://moodle.example.edu', outDir: tmpDir });
+  try {
+    const courseDir = path.join(tmpDir, 'Demo Course', '01 Week 1');
+    await fs.mkdir(courseDir, { recursive: true });
+    await fs.writeFile(path.join(courseDir, 'Note.md'), '# My_Heading\n\n-   hello\u00A0world\n', 'utf8');
+
+    const prefRes = await fetch(`${srv.url}/api/naming/preview`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ maxFileSizeMb: 25, cleanup: { cleanMarkdownBody: true, cleanHeadingUnderscores: true } }),
+    }).then((r) => r.json()) as { maxFileSizeMb: number };
+    assert.equal(prefRes.maxFileSizeMb, 25);
+
+    const cleanRes = await fetch(`${srv.url}/api/archive/cleanup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ outDir: tmpDir }),
+    }).then((r) => r.json()) as { markdownCleaned: number };
+    assert.equal(cleanRes.markdownCleaned, 1);
+
+    const cleaned = await fs.readFile(path.join(courseDir, 'Note.md'), 'utf8');
+    assert.equal(cleaned, '# My Heading\n\n- hello world\n');
+  } finally {
+    await srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

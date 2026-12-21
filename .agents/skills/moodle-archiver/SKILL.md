@@ -42,8 +42,12 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 ## Options Reference
 - `--course <id,id>` — Sync or dry-run only specific course IDs.
 - `--yes` / `--accept-live-notice` — Acknowledge the live-site confirmation gate (non-interactive runs only, after explicit user confirmation).
+- `--zip` / `--zip-name <tpl>` / `--zip-out <file>` / `--exclude-personal` — Package into a clean `.zip` with date-aware naming and optional personal-progress opt-out (keeps deadlines; works offline via `zip` command).
+- `cleanup` command (`--dry-run`, `--clean-markdown`, `--clean-headings`, `--clean-prefixes`, `--dedupe`) — Apply cleanup rules directly to existing local files in `--out` (100% offline, 0 Moodle requests).
+- `--max-file-mb <n>` — Optional per-file download size cap in MiB (`0` = unlimited).
 - `--env-file <file>` — Load defaults/credentials from a specific `.env` file (default: `./.env`).
 - `--fast` — Skip per-activity expansion during `dry-run` for a faster preview (2 requests/course).
+- `--skip-known` — Skip re-expanding static modules (`folder`, `page`, `url`, `book`, `lesson`, `workshop`) already archived on disk (still checks `assign`, `forum`, `quiz`, and newly added items).
 - `--link-format url|html` — Export Moodle URL resources as Windows `.url` shortcuts (default) or `.html` redirects.
 - `--html-snapshots` — Also save standalone `.html` snapshots alongside `.md` pages, books, and forums.
 - `--name-source site|original` — Use Moodle display title (default) or server `Content-Disposition` filename as-is.
@@ -56,6 +60,9 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 - `--separator <str>` — Separator between layered filename parts (default: `" - "`).
 - `--template <tpl>` — Custom filename template (`{course}`, `{section}`, `{subsection}`, `{index}`, `{title}`).
 - `--clean-names` — Clean copy-paste noise (`Copy of`, `(1)`, `(2)`, `_copy`, `final_final`).
+- `--mark-duplicates` / `--no-mark-duplicates` — Add read-only duplicate badges in section indexes (default: on).
+- `--clean-markdown` / `--clean-headings` / `--clean-prefixes` — Opt-in Markdown body, `# Heading` underscore, and glued academic prefix (`Week 01What`) cleanups.
+- `--dedupe` / `--dedupe-labels` — Opt-in per-course non-code file deduplication (keeps earliest section, protects code/data files) and same-section Label-vs-Forum duplicate suppression.
 - `--only <types>` / `--skip <types>` — Filter content types (matches GUI checkboxes: `resource`, `folder`, `assign`, `page`, `url`, `quiz`, `book`, `forum`, `lesson`, `workshop`, `summaries`, `labels`, `descriptionLinks`).
 - `--force` — Re-download items even if already recorded in the manifest / `_audit.json`.
 - `--port <n>` — Override local GUI port (default: `4310`).
@@ -67,7 +74,7 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 ## Build & Verify
 ```powershell
 pnpm run typecheck
-pnpm test   # 20/20 offline tests
+pnpm test   # 40/40 offline tests
 pnpm run build
 ```
 

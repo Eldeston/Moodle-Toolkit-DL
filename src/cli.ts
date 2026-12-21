@@ -2,6 +2,7 @@
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
+import { cleanExistingArchive, describeCleanupRisks } from './cleanup.js';
 import { MoodleClient } from './client.js';
 import { CookieJar } from './cookies.js';
 import { syncCourses } from './downloader.js';
@@ -15,12 +16,18 @@ import {
   type RunLogLevel,
   type RunLogger,
 } from './logger.js';
-import { DEFAULT_REQUEST_WINDOW_DAYS, addRequestHistoryDelta } from './manifest.js';
-import { DEFAULT_CONTENT_FILTERS, DEFAULT_NAMING_SETTINGS } from './naming.js';
+import {
+  DEFAULT_REQUEST_WINDOW_DAYS,
+  addRequestHistoryDelta,
+  loadSavedPreferences,
+  savePreferences,
+} from './manifest.js';
+import { DEFAULT_CLEANUP_SETTINGS, DEFAULT_CONTENT_FILTERS, DEFAULT_NAMING_SETTINGS } from './naming.js';
 import { formatBytes } from './paths.js';
 import { scanCourse } from './scanner.js';
 import { startGuiServer } from './server.js';
-import type { ContentFilters, CourseScanResult, CourseSummary, NamingSettings } from './types.js';
+import { DEFAULT_ZIP_NAME_TEMPLATE, createCleanZipFile, formatZipFilename } from './zip.js';
+import type { CleanupSettings, ContentFilters, CourseScanResult, CourseSummary, NamingSettings } from './types.js';
 
 interface ParsedArgs {
   command: string;
@@ -33,19 +40,28 @@ interface ParsedArgs {
   login: boolean;
   courseIds: number[];
   concurrency: number;
+  maxFileSizeMb: number;
   linkFormat: 'url' | 'html';
   includeHtmlSnapshots: boolean;
   fast: boolean;
+  dryRunFlag: boolean;
+  skipKnown: boolean;
   force: boolean;
   acceptLiveNotice: boolean;
   port: number;
   naming: NamingSettings;
   filters: ContentFilters;
+  cleanup: CleanupSettings;
   match?: string;
   exclude?: string;
   logDir: string;
   logFiles: number;
   logLevel: RunLogLevel;
+  zip: boolean;
+  zipOut?: string;
+  zipName?: string;
+  excludePersonal: boolean;
+  explicitFlags: Set<string>;
 }
 
 function printHelp(): void {
@@ -59,6 +75,8 @@ Commands:
   courses     List enrolled courses (requires --cookies or --login)
   dry-run     Scan selected courses and report exact item counts without downloading
   sync        Download courses into --out with incremental manifest tracking
+  cleanup     Apply configured cleanup rules to existing local files in --out (100% offline, 0 requests)
+  zip         Package archived courses in --out as a clean .zip (no audit/tool metadata, offline)
   gui         Launch the local web dashboard GUI (binds strictly to 127.0.0.1)
 
 Options:
@@ -71,6 +89,7 @@ Options:
   --env-file <file>       Load defaults/credentials from a specific .env file (default: ./.env)
   --course <id[,id...]>   One or more course IDs (repeatable or comma-separated)
   --concurrency <n>       Parallel downloads (default: 5, max: 24)
+  --max-file-mb <n>       Optional per-file download size limit in MiB (default: 0 = unlimited)
   --link-format <fmt>     url | html (default: url)
   --html-snapshots        Also save standalone .html snapshots alongside .md pages/books
   --name-source <mode>    site | original (default: site)
@@ -84,13 +103,25 @@ Options:
   --separator <str>       Separator between layered filename parts (default: " - ")
   --template <tpl>        Custom template ({course}, {section}, {subsection}, {index}, {title})
   --clean-names           Clean copy-paste noise ("(1)", "(2)", "Copy of", repeated dashes/spaces)
+  --mark-duplicates       Add read-only duplicate badges in section indexes (default: on; --no-mark-duplicates to disable)
+  --clean-markdown        Clean Markdown body noise (NBSP, trailing spaces, loose lists, escaped bold dots)
+  --clean-headings        Clean underscores in generated # Headings (skips code filenames & backticks)
+  --clean-prefixes        Space glued academic prefixes like "Week 01What" -> "Week 01 What"
+  --dedupe                Deduplicate identical non-code files per course (keeps earliest section, links later indexes)
+  --dedupe-labels         Suppress same-section Label notes that duplicate a Forum post (>=90% match, no unique links)
   --only <types>          Download only listed types (comma-separated: resource,folder,assign,page,url,quiz,book,forum,lesson,workshop,summaries,labels,descriptionLinks)
   --skip <types>          Exclude listed types (comma-separated)
   --match <text>          Keep only items whose title, type, or path contains <text>
   --exclude <text>        Exclude items whose title, type, or path contains <text>
   --fast                  Skip per-activity expansion during dry-run (faster preview)
+  --dry-run               Preview changes without modifying disk (used with the offline cleanup command)
+  --skip-known            Skip re-expanding static modules (folder/page/url/book/lesson/workshop) already archived on disk
   --force                 Re-download items even if already recorded in manifest
   --yes                   Acknowledge the live-site request notice (non-interactive runs)
+  --zip                   Package the output folder as a clean .zip after sync (excludes audit metadata)
+  --zip-out <file>        Output .zip file path (overrides --zip-name location)
+  --zip-name <template>   ZIP filename schema: {name}, {course}, {date}, {datetime} (default: Moodle-Archive-{date})
+  --exclude-personal      Opt out personal progress/grades/submission dates from ZIP (deadlines are kept)
   --port <port>           Local port for GUI server (default: 4310)
   --log-dir <dir>         Directory for rotating run logs (default: ./logs)
   --log-files <n>         Number of run log files to keep (min: 1, default: 4)
@@ -112,17 +143,24 @@ function parseArgs(argv: string[]): ParsedArgs {
     login: false,
     courseIds: envCfg.courseIds ? [...envCfg.courseIds] : [],
     concurrency: envCfg.concurrency ?? 5,
+    maxFileSizeMb: 0,
     linkFormat: envCfg.linkFormat ?? 'url',
     includeHtmlSnapshots: Boolean(envCfg.includeHtmlSnapshots),
     fast: false,
+    dryRunFlag: false,
+    skipKnown: false,
     force: false,
     acceptLiveNotice: false,
     port: envCfg.port ?? 4310,
     naming: { ...DEFAULT_NAMING_SETTINGS },
     filters: { ...DEFAULT_CONTENT_FILTERS },
+    cleanup: { ...DEFAULT_CLEANUP_SETTINGS },
     logDir: path.resolve(envCfg.logDir ?? path.join(process.cwd(), 'logs')),
     logFiles: envCfg.logFiles ?? DEFAULT_LOG_FILES,
     logLevel: envCfg.logLevel ?? DEFAULT_LOG_LEVEL,
+    zip: false,
+    excludePersonal: false,
+    explicitFlags: new Set<string>(),
   };
 
   const explicitCourses: number[] = [];
@@ -133,6 +171,7 @@ function parseArgs(argv: string[]): ParsedArgs {
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]!;
+    args.explicitFlags.add(token);
     const next = () => rest[++i] ?? '';
     switch (token) {
       case '-h':
@@ -169,6 +208,14 @@ function parseArgs(argv: string[]): ParsedArgs {
         break;
       case '--concurrency':
         args.concurrency = Math.max(1, Math.min(24, Number(next()) || 5));
+        break;
+      case '--max-file-mb': {
+        const mb = Number(next());
+        args.maxFileSizeMb = Number.isFinite(mb) && mb > 0 ? Math.min(10_240, Math.round(mb * 10) / 10) : 0;
+        break;
+      }
+      case '--dry-run':
+        args.dryRunFlag = true;
         break;
       case '--link-format': {
         const fmt = next().toLowerCase();
@@ -214,6 +261,42 @@ function parseArgs(argv: string[]): ParsedArgs {
       case '--clean-names':
         args.naming.cleanHumanNoise = true;
         break;
+      case '--mark-duplicates':
+        args.cleanup.markDuplicates = true;
+        break;
+      case '--no-mark-duplicates':
+        args.cleanup.markDuplicates = false;
+        break;
+      case '--clean-markdown':
+        args.cleanup.cleanMarkdownBody = true;
+        break;
+      case '--no-clean-markdown':
+        args.cleanup.cleanMarkdownBody = false;
+        break;
+      case '--clean-headings':
+        args.cleanup.cleanHeadingUnderscores = true;
+        break;
+      case '--no-clean-headings':
+        args.cleanup.cleanHeadingUnderscores = false;
+        break;
+      case '--clean-prefixes':
+        args.cleanup.cleanGluedPrefixes = true;
+        break;
+      case '--no-clean-prefixes':
+        args.cleanup.cleanGluedPrefixes = false;
+        break;
+      case '--dedupe':
+        args.cleanup.dedupeFiles = true;
+        break;
+      case '--no-dedupe':
+        args.cleanup.dedupeFiles = false;
+        break;
+      case '--dedupe-labels':
+        args.cleanup.dedupeSectionLabels = true;
+        break;
+      case '--no-dedupe-labels':
+        args.cleanup.dedupeSectionLabels = false;
+        break;
       case '--only': {
         const allow = new Set(next().split(',').map((s) => s.trim()));
         for (const key of Object.keys(args.filters) as Array<keyof ContentFilters>) {
@@ -236,6 +319,9 @@ function parseArgs(argv: string[]): ParsedArgs {
         break;
       case '--fast':
         args.fast = true;
+        break;
+      case '--skip-known':
+        args.skipKnown = true;
         break;
       case '--force':
         args.force = true;
@@ -262,6 +348,20 @@ function parseArgs(argv: string[]): ParsedArgs {
       }
       case '--debug':
         args.logLevel = 'debug';
+        break;
+      case '--zip':
+        args.zip = true;
+        break;
+      case '--zip-out':
+        args.zip = true;
+        args.zipOut = path.resolve(next());
+        break;
+      case '--zip-name':
+        args.zip = true;
+        args.zipName = next();
+        break;
+      case '--exclude-personal':
+        args.excludePersonal = true;
         break;
       default:
         throw new Error(`Unknown option: ${token}`);
@@ -378,19 +478,14 @@ async function resolveSelectedCourses(client: MoodleClient, courseIds: number[])
 async function requireLiveSiteConfirmation(targetUrl: string, command: string, preAccepted: boolean): Promise<void> {
   const extra =
     command === 'dry-run'
-      ? '\n  Note: A full dry-run still sends HTTP GET requests to activity pages (use --fast for 2 requests/course).'
-      : command === 'gui'
-        ? '\n  Note: Dashboard actions (Probe, Sign In, Dry-Run, Sync) send real HTTP requests to your Moodle site.'
-        : '';
+      ? '\n  Tip: A full dry-run still reads activity pages (use --fast for 2 requests/course, or --skip-known on repeat runs).'
+      : '';
 
   console.warn(
-    `\n[IMPORTANT] Live Moodle Site Confirmation & Liability Notice\n` +
-      `  Target:  ${targetUrl}\n` +
-      `  Command: ${command}\n` +
-      `  This is solely a student convenience tool containing no Moodle data or access-control bypasses.\n` +
-      `  It sends real HTTP requests to your institution's server (may be logged or rate-limited by IT).\n` +
-      `  You are solely responsible for how you use it and for complying with institutional policies & law.\n` +
-      `  The author, maintainers, and contributors accept NO liability for legal, academic, or other damages.` +
+    `\n[Notice] Connecting to Moodle (${command})\n` +
+      `  Target: ${targetUrl}\n` +
+      `  This sends HTTP requests to your Moodle site using your own account.\n` +
+      `  Keep concurrency modest (3-5) and follow your institution's guidelines. Provided as-is (MIT).` +
       `${extra}\n`,
   );
 
@@ -398,13 +493,13 @@ async function requireLiveSiteConfirmation(targetUrl: string, command: string, p
 
   if (!input.isTTY) {
     throw new Error(
-      'Confirmation required before contacting a live Moodle site or launching the GUI. Re-run interactively or pass --yes.',
+      'Confirmation required before connecting to a Moodle site. Re-run interactively or pass --yes.',
     );
   }
 
   const rl = readline.createInterface({ input, output });
   try {
-    const answer = (await rl.question('Type "yes" to acknowledge and continue: ')).trim().toLowerCase();
+    const answer = (await rl.question('Type "yes" to continue: ')).trim().toLowerCase();
     if (answer !== 'y' && answer !== 'yes') {
       throw new Error('Cancelled by user.');
     }
@@ -423,6 +518,69 @@ async function main(): Promise<void> {
 
   if (args.command === 'help') {
     printHelp();
+    return;
+  }
+
+  if (args.command === 'cleanup') {
+    const saved = await loadSavedPreferences(args.outDir);
+    if (saved) {
+      const f = args.explicitFlags;
+      if (!f.has('--clean-names')) args.naming.cleanHumanNoise = saved.naming.cleanHumanNoise;
+      if (!f.has('--mark-duplicates') && !f.has('--no-mark-duplicates')) args.cleanup.markDuplicates = saved.cleanup.markDuplicates;
+      if (!f.has('--clean-markdown') && !f.has('--no-clean-markdown')) args.cleanup.cleanMarkdownBody = saved.cleanup.cleanMarkdownBody;
+      if (!f.has('--clean-headings') && !f.has('--no-clean-headings')) args.cleanup.cleanHeadingUnderscores = saved.cleanup.cleanHeadingUnderscores;
+      if (!f.has('--clean-prefixes') && !f.has('--no-clean-prefixes')) args.cleanup.cleanGluedPrefixes = saved.cleanup.cleanGluedPrefixes;
+      if (!f.has('--dedupe') && !f.has('--no-dedupe')) args.cleanup.dedupeFiles = saved.cleanup.dedupeFiles;
+      if (!f.has('--dedupe-labels') && !f.has('--no-dedupe-labels')) args.cleanup.dedupeSectionLabels = saved.cleanup.dedupeSectionLabels;
+    }
+    const risks = describeCleanupRisks(args.cleanup, args.naming);
+    if (risks.length > 0) {
+      console.warn('\n[Formatting & Cleanup Warning] Risk of formatting changes or information loss:');
+      for (const r of risks) {
+        console.warn(`  - ${r.label}: ${r.effect}`);
+      }
+      console.warn('');
+    }
+    console.log(
+      `Running offline local formatting & cleanup on ${args.outDir}${args.dryRunFlag ? ' (dry-run preview)' : ''} (0 Moodle requests)...`,
+    );
+    const res = await cleanExistingArchive(args.outDir, {
+      naming: args.naming,
+      cleanup: args.cleanup,
+      dryRun: args.dryRunFlag,
+    });
+    if (res.duplicateGroups.length > 0) {
+      console.log('\nDuplicate files summary (kept canonical copies):');
+      for (const grp of res.duplicateGroups) {
+        console.log(`  - Kept "${grp.kept}" (${grp.action}: ${grp.duplicates.join(', ')})`);
+      }
+    }
+    console.log(
+      `\nDone (${res.dryRun ? 'preview only' : 'applied'}): ${res.coursesScanned} course(s), ${res.markdownCleaned} Markdown cleaned, ${res.renamed} renamed, ${res.deduplicated} deduplicated (${formatBytes(res.bytesSaved)} saved), ${res.duplicateGroups.length} duplicate group(s).`,
+    );
+    console.log(
+      `Tip: Open "${args.outDir}" as an Obsidian vault (highly recommended) for easy navigation across <Folder> Index.md files and Graph View.`,
+    );
+    return;
+  }
+
+  if (args.command === 'zip') {
+    const saved = await loadSavedPreferences(args.outDir);
+    const zipNameTpl = args.zipName ?? saved?.zipNameTemplate ?? DEFAULT_ZIP_NAME_TEMPLATE;
+    const excludePersonal = args.explicitFlags.has('--exclude-personal')
+      ? args.excludePersonal
+      : Boolean(saved?.zipExcludePersonal);
+    const zipTarget = args.zipOut ?? path.resolve(process.cwd(), formatZipFilename(zipNameTpl));
+    console.log(
+      `Packaging ${args.outDir} -> ${zipTarget} (excluding audit metadata${excludePersonal ? '; personal progress opted out, deadlines kept' : ''})...`,
+    );
+    const result = await createCleanZipFile(args.outDir, zipTarget, { excludePersonal });
+    console.log(
+      `Done: ${result.zipPath} (${result.fileCount} files, ${formatBytes(result.zipBytes)}, ${result.excludedCount} excluded${result.sanitizedCount ? `, ${result.sanitizedCount} Markdown sanitized` : ''}).`,
+    );
+    console.log(
+      'Tip: Open the unzipped folder (or your courses/ directory) in Obsidian (highly recommended) for easy index & Graph View navigation.',
+    );
     return;
   }
 
@@ -456,7 +614,7 @@ async function main(): Promise<void> {
 
   if (args.command === 'gui') {
     const logger = createRunLogger({ dir: args.logDir, maxFiles: args.logFiles, level: args.logLevel, label: 'gui' });
-    const { url } = await startGuiServer({
+    const { url, close } = await startGuiServer({
       port: args.port,
       defaultUrl: args.url,
       outDir: args.outDir,
@@ -464,6 +622,16 @@ async function main(): Promise<void> {
       logFiles: args.logFiles,
       logLevel: args.logLevel,
     });
+    let shuttingDown = false;
+    const shutdown = async () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
+      await close().catch(() => undefined);
+      logger.close();
+      process.exit(0);
+    };
+    process.once('SIGINT', () => void shutdown());
+    process.once('SIGTERM', () => void shutdown());
     console.log(`Moodle Archiver GUI running at ${url}`);
     console.log(`Output folder: ${args.outDir}`);
     if (logger.filePath) console.log(`Log file: ${logger.filePath} (keeping up to ${args.logFiles}, level: ${args.logLevel})`);
@@ -500,6 +668,40 @@ async function main(): Promise<void> {
   if (args.command === 'dry-run' || args.command === 'sync') {
     if (!args.url.trim()) throw new Error('Moodle URL required: pass --url https://moodle.example.edu or set MOODLE_URL in .env.');
     const isDryRun = args.command === 'dry-run';
+    // Restore auto-saved customization preferences from outDir unless explicitly overridden by CLI flags.
+    const saved = await loadSavedPreferences(args.outDir);
+    if (saved) {
+      const f = args.explicitFlags;
+      if (!f.has('--name-source')) args.naming.fileNameSource = saved.naming.fileNameSource;
+      if (!f.has('--index-folders') && !f.has('--no-index-folders')) args.naming.indexFolders = saved.naming.indexFolders;
+      if (!f.has('--index-files')) args.naming.indexFiles = saved.naming.indexFiles;
+      if (!f.has('--pad')) args.naming.indexPadWidth = saved.naming.indexPadWidth;
+      if (!f.has('--prefix-course')) args.naming.prefixWithCourse = saved.naming.prefixWithCourse;
+      if (!f.has('--course-label') && !f.has('--custom-course')) args.naming.courseLabelMode = saved.naming.courseLabelMode;
+      if (!f.has('--custom-course')) args.naming.customCourseLabel = saved.naming.customCourseLabel;
+      if (!f.has('--separator')) args.naming.separator = saved.naming.separator;
+      if (!f.has('--template')) args.naming.customTemplate = saved.naming.customTemplate;
+      if (!f.has('--clean-names')) args.naming.cleanHumanNoise = saved.naming.cleanHumanNoise;
+      if (!f.has('--mark-duplicates') && !f.has('--no-mark-duplicates')) args.cleanup.markDuplicates = saved.cleanup.markDuplicates;
+      if (!f.has('--clean-markdown') && !f.has('--no-clean-markdown')) args.cleanup.cleanMarkdownBody = saved.cleanup.cleanMarkdownBody;
+      if (!f.has('--clean-headings') && !f.has('--no-clean-headings')) args.cleanup.cleanHeadingUnderscores = saved.cleanup.cleanHeadingUnderscores;
+      if (!f.has('--clean-prefixes') && !f.has('--no-clean-prefixes')) args.cleanup.cleanGluedPrefixes = saved.cleanup.cleanGluedPrefixes;
+      if (!f.has('--dedupe') && !f.has('--no-dedupe')) args.cleanup.dedupeFiles = saved.cleanup.dedupeFiles;
+      if (!f.has('--dedupe-labels') && !f.has('--no-dedupe-labels')) args.cleanup.dedupeSectionLabels = saved.cleanup.dedupeSectionLabels;
+      if (!f.has('--only') && !f.has('--skip')) args.filters = { ...saved.filters };
+      if (!f.has('--link-format')) args.linkFormat = saved.linkFormat;
+      if (!f.has('--html-snapshots')) args.includeHtmlSnapshots = saved.includeHtmlSnapshots;
+      if (!f.has('--concurrency')) args.concurrency = saved.concurrency;
+      if (!f.has('--max-file-mb')) args.maxFileSizeMb = saved.maxFileSizeMb;
+      if (!f.has('--skip-known')) args.skipKnown = saved.skipKnownModules;
+    }
+    const activeRisks = describeCleanupRisks(args.cleanup, args.naming);
+    if (activeRisks.length > 0) {
+      console.warn('\n[Formatting & Cleanup Warning] Enabled formatting/cleanup options carry a risk of formatting changes or information loss:');
+      for (const r of activeRisks) {
+        console.warn(`  - ${r.label}: ${r.effect}`);
+      }
+    }
     await requireLiveSiteConfirmation(args.url, args.command, args.acceptLiveNotice);
     const logger = createRunLogger({ dir: args.logDir, maxFiles: args.logFiles, level: args.logLevel, label: args.command });
     try {
@@ -515,10 +717,13 @@ async function main(): Promise<void> {
         console.log(`Scanning [${course.id}] ${course.fullname}...`);
         const scan = await scanCourse(client, course, {
           expandActivities: !args.fast,
+          outDir: args.outDir,
+          skipKnownModules: args.skipKnown,
           linkFormat: args.linkFormat,
           includeHtmlSnapshots: args.includeHtmlSnapshots,
           naming: args.naming,
           filters: args.filters,
+          cleanup: args.cleanup,
         });
         scans.push(scan);
       }
@@ -540,16 +745,30 @@ async function main(): Promise<void> {
         outDir: args.outDir,
         dryRun: isDryRun,
         concurrency: args.concurrency,
+        maxFileSizeMb: args.maxFileSizeMb,
         force: args.force,
         linkFormat: args.linkFormat,
         includeHtmlSnapshots: args.includeHtmlSnapshots,
         naming: args.naming,
+        cleanup: args.cleanup,
         selectedKeys,
         onProgress: (ev) => {
           if (ev.phase === 'item-done') {
-            console.log(`  [${ev.completed}/${ev.total}] Saved: ${ev.savedPath}`);
+            if (ev.changeKind === 'format-upgraded') {
+              console.log(`  [${ev.completed}/${ev.total}] Upgraded naming/format: ${ev.previousPath} -> ${ev.savedPath}`);
+            } else if (ev.changeKind === 'updated') {
+              console.log(`  [${ev.completed}/${ev.total}] Updated content: ${ev.savedPath}`);
+            } else {
+              console.log(`  [${ev.completed}/${ev.total}] Saved: ${ev.savedPath}`);
+            }
+          } else if (ev.phase === 'item-migrate') {
+            console.log(`  [${ev.completed}/${ev.total}] Upgraded naming/format (renamed): ${ev.previousPath ?? ''} -> ${ev.savedPath}`);
           } else if (ev.phase === 'item-skip') {
-            console.log(`  [${ev.completed}/${ev.total}] Skipped (unchanged): ${ev.item?.title}`);
+            if (ev.skipReason === 'exceeds-size-limit') {
+              console.warn(`  [${ev.completed}/${ev.total}] Skipped (size limit): ${ev.item?.title} — ${ev.error ?? ''}`);
+            } else {
+              console.log(`  [${ev.completed}/${ev.total}] Skipped (unchanged): ${ev.item?.title}`);
+            }
           } else if (ev.phase === 'item-error') {
             console.error(`  [${ev.completed}/${ev.total}] FAILED: ${ev.item?.title} — ${ev.error}`);
           }
@@ -563,15 +782,56 @@ async function main(): Promise<void> {
           .map(([k, v]) => `${k}: ${v}`)
           .join(', ');
         console.log(
-          `Course [${report.courseId}] ${report.courseName} [${report.source}]: ${report.totalItems} items (${report.newItems} new, ${report.modifiedItems} modified, ${report.unchangedItems} unchanged), ${report.sectionCount} sections / ${report.subsectionCount} subsections, known size: ${formatBytes(report.knownBytes)}`,
+          `Course [${report.courseId}] ${report.courseName} [${report.source}]: ${report.totalItems} items (${report.newItems} new, ${report.modifiedItems} modified, ${report.migratedItems} format-upgrades, ${report.unchangedItems} unchanged), ${report.sectionCount} sections / ${report.subsectionCount} subsections, known size: ${formatBytes(report.knownBytes)}`,
         );
+        if (report.formatChanged) console.log('  Note: Format customization changed — existing files will be upgraded/renamed locally.');
         if (types) console.log(`  Breakdown: ${types}`);
         for (const w of report.warnings) console.log(`  Warning: ${w}`);
       }
       if (!isDryRun) {
+        await savePreferences(args.outDir, {
+          naming: args.naming,
+          filters: args.filters,
+          cleanup: args.cleanup,
+          linkFormat: args.linkFormat,
+          includeHtmlSnapshots: args.includeHtmlSnapshots,
+          concurrency: args.concurrency,
+          maxFileSizeMb: args.maxFileSizeMb,
+          skipKnownModules: args.skipKnown,
+        }).catch(() => undefined);
+        if (summary.duplicateGroups.length > 0) {
+          console.log('\nDuplicate files summary (kept canonical copies):');
+          for (const grp of summary.duplicateGroups) {
+            console.log(`  - Kept "${grp.kept}" (${grp.action}: ${grp.duplicates.join(', ')})`);
+          }
+        }
+        const newSaved = Math.max(0, summary.downloaded - summary.updated);
+        const extraNotes = [
+          summary.updated > 0 ? `${summary.updated} updated` : '',
+          summary.migrated > 0 ? `${summary.migrated} upgraded/renamed` : '',
+          summary.purged > 0 ? `${summary.purged} purged` : '',
+          summary.deduplicated > 0 ? `${summary.deduplicated} deduplicated` : '',
+          summary.skippedLarge > 0 ? `${summary.skippedLarge} over size cap` : '',
+        ]
+          .filter(Boolean)
+          .join(', ');
         console.log(
-          `Done in ${(summary.durationMs / 1000).toFixed(1)}s — downloaded: ${summary.downloaded}, skipped: ${summary.skipped}, failed: ${summary.failed}, written: ${formatBytes(summary.bytesWritten)}`,
+          `Done in ${(summary.durationMs / 1000).toFixed(1)}s — ${newSaved} new${extraNotes ? `, ${extraNotes}` : ''}, ${summary.skipped} skipped, ${summary.failed} failed, written: ${formatBytes(summary.bytesWritten)}`,
         );
+        console.log(
+          `Tip: Open "${args.outDir}" as an Obsidian vault (highly recommended) for easy navigation across <Folder> Index.md files and Graph View.`,
+        );
+        if (args.zip) {
+          const zipNameTpl = args.zipName ?? saved?.zipNameTemplate ?? DEFAULT_ZIP_NAME_TEMPLATE;
+          const excludePersonal = args.explicitFlags.has('--exclude-personal')
+            ? args.excludePersonal
+            : Boolean(saved?.zipExcludePersonal);
+          const zipTarget = args.zipOut ?? path.resolve(process.cwd(), formatZipFilename(zipNameTpl));
+          const z = await createCleanZipFile(args.outDir, zipTarget, { excludePersonal });
+          console.log(
+            `Packaged clean ZIP: ${z.zipPath} (${z.fileCount} files, ${formatBytes(z.zipBytes)}, ${z.excludedCount} excluded${z.sanitizedCount ? `, ${z.sanitizedCount} Markdown sanitized` : ''}).`,
+          );
+        }
       }
       const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
       console.log(

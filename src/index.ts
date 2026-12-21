@@ -10,5 +10,7 @@ export * from './mobile.js';
 export * from './scanner.js';
 export * from './manifest.js';
 export * from './obsidian.js';
+export * from './cleanup.js';
+export * from './zip.js';
 export * from './downloader.js';
 export * from './server.js';

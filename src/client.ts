@@ -392,7 +392,10 @@ export class MoodleClient {
    * Sign in via Moodle's standard username/password form and capture session cookies in memory.
    * Passwords are never written to disk or logged.
    */
-  async loginWithPassword(username: string, password: string): Promise<{ ok: boolean; message: string; sesskey?: string }> {
+  async loginWithPassword(
+    username: string,
+    password: string,
+  ): Promise<{ ok: boolean; message: string; sesskey?: string; userHint?: string }> {
     const loginUrl = `${this.baseUrl}/login/index.php`;
     const page = await this.getText(loginUrl);
     if (page.status >= 400) {
@@ -437,8 +440,15 @@ export class MoodleClient {
     }
 
     this.cachedSesskey = sesskey;
-    this.logger.info('auth', 'login.ok', { finalUrl: redactUrl(finalUrl), cookieNames: this.cookieJar.getCookieNames() });
-    return { ok: true, message: 'Authenticated with Moodle session cookie.', sesskey };
+    const $post = cheerio.load(html);
+    const userHint =
+      cleanLabel($post('.usertext, .usermenu .logininfo, [data-title="profile"]').first().text()) || undefined;
+    this.logger.info('auth', 'login.ok', {
+      finalUrl: redactUrl(finalUrl),
+      userHintFound: Boolean(userHint),
+      cookieNames: this.cookieJar.getCookieNames(),
+    });
+    return { ok: true, message: 'Authenticated with Moodle session cookie.', sesskey, userHint };
   }
 
   /**

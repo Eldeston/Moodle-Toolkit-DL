@@ -1,23 +1,29 @@
 import * as cheerio from 'cheerio';
+import fs from 'node:fs/promises';
 import { detectAccessWarning, isLoginPageHtml, type MoodleClient } from './client.js';
 import { describeError, redactUrl } from './logger.js';
+import { computeFormatSignature, loadCourseAudit, type CourseAuditEntry, type CourseAuditFile } from './manifest.js';
 import {
+  applyMarkdownCleanup,
   buildLinkExport,
   buildStandaloneHtml,
   htmlToMarkdown,
   normalizeMoodleHtmlForHash,
   safeHttpUrl,
   sha1,
+  withMoodleSourceLink,
 } from './html.js';
 import {
   formatFolderSegment,
   formatLayeredFileName,
+  resolveCleanupSettings,
   resolveContentFilters,
   resolveNamingSettings,
 } from './naming.js';
-import { cleanLabel, joinRelativePath, safeDecodeSegment, sanitizeSegment } from './paths.js';
+import { cleanLabel, joinRelativePath, safeDecodeSegment, sanitizeSegment, toFsPath } from './paths.js';
 import type {
   ArchiveItem,
+  CleanupSettings,
   ContentFilters,
   CourseScanResult,
   CourseSectionNode,
@@ -36,6 +42,7 @@ interface RawStateSection {
   parentsectionid?: number | string | null;
   uservisible?: boolean;
   summary?: string;
+  sectionurl?: string;
 }
 
 interface RawStateCm {
@@ -73,7 +80,74 @@ export interface ScanCourseOptions {
   includeHtmlSnapshots?: boolean;
   naming?: Partial<NamingSettings>;
   filters?: Partial<ContentFilters>;
+  cleanup?: Partial<CleanupSettings>;
   signal?: AbortSignal;
+  /** Output directory containing existing course `_audit.json` (used with `skipKnownModules`). */
+  outDir?: string;
+  /** Skip re-expanding static modules (folder, page, url, book, lesson, workshop) already archived on disk. */
+  skipKnownModules?: boolean;
+}
+
+const STATIC_SKIPPABLE_MODULES = new Set<ModuleKind>(['folder', 'page', 'url', 'book', 'lesson', 'workshop']);
+
+/**
+ * Trim text cleanly on a word boundary without chopping words mid-character
+ * or leaving unbalanced opening brackets/parentheses (e.g. "(dead" -> "").
+ */
+export function trimAtWordBoundary(raw: string, maxLen = 56): string {
+  let text = cleanLabel(raw);
+  if (!text) return '';
+  if (text.length > maxLen) {
+    const slice = text.slice(0, maxLen);
+    const lastSpace = slice.lastIndexOf(' ');
+    text = lastSpace >= Math.floor(maxLen * 0.45) ? slice.slice(0, lastSpace) : slice;
+  }
+  text = text.replace(/[\s,;:.\-_–—/]+$/g, '').trim();
+  if ((text.match(/\(/g) ?? []).length > (text.match(/\)/g) ?? []).length) {
+    text = text.replace(/\s*\([^)]*$/, '').trim();
+  }
+  if ((text.match(/\[/g) ?? []).length > (text.match(/\]/g) ?? []).length) {
+    text = text.replace(/\s*\[[^\]]*$/, '').trim();
+  }
+  return text.replace(/[\s,;:.\-_–—/]+$/g, '').trim();
+}
+
+/**
+ * Derive a clean, human-readable title for a Moodle Text/Media label from its HTML:
+ * prefers a short heading or first bold phrase, otherwise trims the first sentence/line at a word boundary.
+ */
+export function buildCleanLabelTitle(labelHtml: string, fallback: string): string {
+  const $ = cheerio.load(labelHtml);
+  const heading = cleanLabel($('h1, h2, h3, h4, h5').first().text());
+  if (heading && heading.length >= 3) {
+    return trimAtWordBoundary(heading, 56) || fallback;
+  }
+  const firstStrong = cleanLabel($('p > strong, p > b, strong, b').first().text());
+  if (firstStrong && firstStrong.length >= 4 && firstStrong.length <= 64) {
+    return trimAtWordBoundary(firstStrong, 56) || fallback;
+  }
+  const firstBlock = cleanLabel($('p, li, div').first().text()) || cleanLabel(labelHtml);
+  return trimAtWordBoundary(firstBlock, 56) || fallback;
+}
+
+/**
+ * Turn raw URL link labels (e.g. "https://www.mongodb.com/try/download/compass") into
+ * clean human-readable labels ("mongodb.com - try download compass") instead of "https___www...".
+ */
+export function readableLinkLabel(rawLabel: string, parsedUrl: URL): string {
+  const cleaned = cleanLabel(rawLabel);
+  if (cleaned && !/^https?:\/\//i.test(cleaned)) {
+    return trimAtWordBoundary(cleaned, 60) || parsedUrl.hostname.replace(/^www\./i, '');
+  }
+  const host = parsedUrl.hostname.replace(/^www\./i, '');
+  const slug = parsedUrl.pathname
+    .split('/')
+    .map((s) => safeDecodeSegment(s).replace(/[-_]+/g, ' ').trim())
+    .filter((s) => s && !/^(index|default)\.(html?|php)$/i.test(s))
+    .slice(0, 3)
+    .join(' ');
+  const combined = slug ? `${host} - ${slug}` : host;
+  return trimAtWordBoundary(combined, 60) || host;
 }
 
 function normalizeModuleKind(raw: string): ModuleKind {
@@ -105,8 +179,10 @@ export function parseAjaxCourseState(
   state: RawCourseFormatState,
   baseUrl: string,
   rawNaming?: Partial<NamingSettings>,
+  rawCleanup?: Partial<CleanupSettings>,
 ): { sections: CourseSectionNode[]; modules: DiscoveredModule[] } {
   const naming = resolveNamingSettings(rawNaming);
+  const cleanup = resolveCleanupSettings(rawCleanup);
   const rawSections = state.section ?? [];
   const sectionMap = new Map<string, RawStateSection>();
   const childCounters = new Map<string, number>();
@@ -130,7 +206,7 @@ export function parseAjaxCourseState(
     const cached = resolvedPaths.get(key);
     if (cached) return cached;
     if (visited.has(key)) {
-      const fallback = formatFolderSegment(section.title || section.name || `Section ${key}`, undefined, naming);
+      const fallback = formatFolderSegment(section.title || section.name || `Section ${key}`, undefined, naming, cleanup);
       return [fallback];
     }
     visited.add(key);
@@ -143,7 +219,7 @@ export function parseAjaxCourseState(
         const parentPath = resolveSectionPath(parent, visited);
         const parentTitles = resolvedTitles.get(String(parent.id));
         const subTitle = rawTitle || `Subsection ${section.number ?? key}`;
-        const childFolder = formatFolderSegment(subTitle, subsectionOrder.get(key), naming);
+        const childFolder = formatFolderSegment(subTitle, subsectionOrder.get(key), naming, cleanup);
         const chain = [...parentPath, childFolder];
         resolvedPaths.set(key, chain);
         resolvedTitles.set(key, {
@@ -156,7 +232,7 @@ export function parseAjaxCourseState(
 
     const secNum = Number(section.number ?? 0);
     const titleText = rawTitle || `Section ${String(secNum).padStart(naming.indexPadWidth, '0')}`;
-    const folder = formatFolderSegment(titleText, secNum, naming);
+    const folder = formatFolderSegment(titleText, secNum, naming, cleanup);
     const single = [folder];
     resolvedPaths.set(key, single);
     resolvedTitles.set(key, { sectionTitle: titleText });
@@ -175,6 +251,7 @@ export function parseAjaxCourseState(
         parentId: isSubsection ? String(s.parentsectionid) : undefined,
         isSubsection,
         summaryHtml: s.summary ?? '',
+        viewUrl: s.sectionurl ? safeAbsoluteUrl(s.sectionurl, baseUrl) : undefined,
       };
     });
 
@@ -193,7 +270,7 @@ export function parseAjaxCourseState(
     const titles = resolvedTitles.get(sectionId);
     const sectionPath = secNode
       ? secNode.pathParts
-      : [formatFolderSegment(`Section ${cm.sectionnumber ?? 0}`, Number(cm.sectionnumber ?? 0), naming)];
+      : [formatFolderSegment(`Section ${cm.sectionnumber ?? 0}`, Number(cm.sectionnumber ?? 0), naming, cleanup)];
 
     modules.push({
       id: String(cm.id),
@@ -220,6 +297,7 @@ export function parseCourseDom(
   html: string,
   baseUrl: string,
   rawNaming?: Partial<NamingSettings>,
+  rawCleanup?: Partial<CleanupSettings>,
 ): {
   courseTitle: string | null;
   courseSummaryHtml: string;
@@ -227,6 +305,7 @@ export function parseCourseDom(
   modules: DiscoveredModule[];
   sectionSummaries: Map<string, string>;
   sectionSummariesByNumber: Map<number, string>;
+  inlineFolders: Map<string, string>;
   labels: Array<{
     id: string;
     sectionId: string;
@@ -239,6 +318,7 @@ export function parseCourseDom(
   }>;
 } {
   const naming = resolveNamingSettings(rawNaming);
+  const cleanup = resolveCleanupSettings(rawCleanup);
   const $ = cheerio.load(html);
   const courseTitle =
     cleanLabel($('header#page-header h1, .page-header-headings h1, h1').first().text()) || null;
@@ -252,6 +332,7 @@ export function parseCourseDom(
   const modules: DiscoveredModule[] = [];
   const sectionSummaries = new Map<string, string>();
   const sectionSummariesByNumber = new Map<number, string>();
+  const inlineFolders = new Map<string, string>();
   const labels: Array<{
     id: string;
     sectionId: string;
@@ -298,10 +379,10 @@ export function parseCourseDom(
       subsectionCounters.set(parentId, nextOrder);
       subsectionTitle = rawTitle || `Subsection ${nextOrder}`;
       sectionTitle = parentNode?.title ?? sectionTitle;
-      const childName = formatFolderSegment(subsectionTitle, nextOrder, naming);
+      const childName = formatFolderSegment(subsectionTitle, nextOrder, naming, cleanup);
       pathParts = parentNode ? [...parentNode.pathParts, childName] : [childName];
     } else {
-      pathParts = [formatFolderSegment(sectionTitle, sectionNum, naming)];
+      pathParts = [formatFolderSegment(sectionTitle, sectionNum, naming, cleanup)];
     }
 
     const summaryCandidates = node
@@ -325,6 +406,7 @@ export function parseCourseDom(
       }
     }
 
+    const secHref = node.find('> .course-section-header .sectionname a[href], > .content .sectionname a[href]').first().attr('href');
     sections.push({
       id: sectionId,
       number: sectionNum,
@@ -332,6 +414,7 @@ export function parseCourseDom(
       pathParts,
       isSubsection,
       summaryHtml,
+      viewUrl: secHref ? safeAbsoluteUrl(secHref, baseUrl) : undefined,
     });
 
     let itemCounter = 0;
@@ -347,7 +430,7 @@ export function parseCourseDom(
         const contentEl = act.find('.description-inner, .contentwithoutlink, .activity-altcontent').first();
         const labelHtml = contentEl.html() || '';
         if (!labelHtml.trim()) return;
-        const snippet = cleanLabel(labelHtml).slice(0, 48) || `Note ${itemCounter}`;
+        const snippet = buildCleanLabelTitle(labelHtml, `Note ${itemCounter}`);
         labels.push({
           id: actId,
           sectionId,
@@ -359,6 +442,17 @@ export function parseCourseDom(
           html: labelHtml,
         });
         return;
+      }
+
+      // Detect inline-displayed mod_folder trees directly on the course page (saves 1 GET per folder).
+      if (act.hasClass('modtype_folder') && act.find('.foldertree a[href*="/pluginfile.php/"]').length > 0) {
+        const folderId =
+          act.attr('data-id') ||
+          act.attr('id')?.replace(/^module-/, '') ||
+          act.find('a[href*="/mod/folder/view.php"]').first().attr('href')?.match(/[?&]id=(\d+)/)?.[1];
+        if (folderId) {
+          inlineFolders.set(folderId, act.html() || '');
+        }
       }
 
       const anchor = act.find('a.aalink[href*="/mod/"], a[href*="/mod/"]').first();
@@ -401,7 +495,7 @@ export function parseCourseDom(
     });
   });
 
-  return { courseTitle, courseSummaryHtml, sections, modules, sectionSummaries, sectionSummariesByNumber, labels };
+  return { courseTitle, courseSummaryHtml, sections, modules, sectionSummaries, sectionSummariesByNumber, inlineFolders, labels };
 }
 
 function safeAbsoluteUrl(raw: string, baseUrl: string): string | undefined {
@@ -487,7 +581,7 @@ export function extractEmbeddedAssets(
     }
     if (existingUrls.has(safe) || seenExt.has(safe)) continue;
     seenExt.add(safe);
-    externalLinks.push({ url: safe, label: (label || parsed.hostname).slice(0, 60) });
+    externalLinks.push({ url: safe, label: readableLinkLabel(label, parsed) });
   }
 
   return { externalLinks, embeddedFiles, hasDraftFileLinks };
@@ -501,6 +595,21 @@ const ASSIGN_PATTERNS: Array<[RegExp, string]> = [
 
 const FOLDER_PATTERN = /^\/pluginfile\.php\/\d+\/mod_folder\/content\/\d+\/(.+)$/;
 const WORKSHOP_PATTERN = /^\/pluginfile\.php\/\d+\/mod_workshop\/(?:introattachment|instructauthors|instructreviewers|submission_attachment)\/\d+\/(.+)$/;
+export const LEGACY_UNDERSCORE_CONTENT_FILES = [
+  '_Assessment Instructions.md',
+  '_Graded Feedback.md',
+  '_Description.md',
+  '_Lesson.md',
+  '_Workshop.md',
+] as const;
+
+export const ASSESSMENT_INSTRUCTIONS_FILENAME = 'Assessment Instructions.md';
+export const GRADED_FEEDBACK_FILENAME = 'Graded Feedback.md';
+export const DESCRIPTION_FILENAME = 'Description.md';
+export const LESSON_FILENAME = 'Lesson.md';
+export const WORKSHOP_FILENAME = 'Workshop.md';
+
+const DEFAULT_FORUM_BOILERPLATE_RE = /^(?:general news and announcements\.?|news and announcements\.?)$/i;
 const FORM_MODULES = new Set(['feedback', 'choice', 'survey', 'questionnaire']);
 
 /**
@@ -520,6 +629,7 @@ export async function scanCourse(
   } = options;
   const naming = resolveNamingSettings(options.naming);
   const filters = resolveContentFilters(options.filters);
+  const cleanup = resolveCleanupSettings(options.cleanup);
   const warnings: string[] = [];
 
   const courseViewUrl = `${client.baseUrl}/course/view.php?id=${course.id}`;
@@ -532,7 +642,7 @@ export async function scanCourse(
     throw new Error(`Cannot access course ${course.id} (HTTP ${pageRes.status} or login required).`);
   }
 
-  const domData = parseCourseDom(pageRes.text, client.baseUrl, naming);
+  const domData = parseCourseDom(pageRes.text, client.baseUrl, naming, cleanup);
   client.logger.snapshot(`course-${course.id}.html`, pageRes.text);
   const $courseDom = cheerio.load(pageRes.text);
   const summarySelectorHits = {
@@ -575,7 +685,7 @@ export async function scanCourse(
     );
     const parsedState = typeof rawState === 'string' ? (JSON.parse(rawState) as RawCourseFormatState) : rawState;
     client.logger.snapshot(`course-${course.id}-state.json`, JSON.stringify(parsedState, null, 2));
-    const ajaxResult = parseAjaxCourseState(parsedState, client.baseUrl, naming);
+    const ajaxResult = parseAjaxCourseState(parsedState, client.baseUrl, naming, cleanup);
     const ajaxRawSections = parsedState.section ?? [];
     const ajaxSectionsWithSummary = ajaxRawSections.filter((s) => Boolean(s.summary && s.summary.trim())).length;
     const ajaxSectionKeys = ajaxRawSections[0] ? Object.keys(ajaxRawSections[0]) : [];
@@ -611,6 +721,7 @@ export async function scanCourse(
         return {
           ...s,
           summaryHtml: merged,
+          viewUrl: s.viewUrl ?? `${client.baseUrl}/course/view.php?id=${course.id}#section-${s.number}`,
         };
       });
       modules = ajaxResult.modules;
@@ -633,6 +744,12 @@ export async function scanCourse(
     subsectionsWithSummary: sections.filter((s) => s.isSubsection && Boolean(s.summaryHtml.trim())).length,
     filtersSummariesEnabled: filters.summaries,
   });
+
+  // Ensure every section (including DOM-fallback sections) has a direct Moodle section link.
+  sections = sections.map((s) => ({
+    ...s,
+    viewUrl: s.viewUrl ?? `${client.baseUrl}/course/view.php?id=${course.id}#section-${s.number}`,
+  }));
 
   const sectionById = new Map(sections.map((s) => [s.id, s]));
   const items: ArchiveItem[] = [];
@@ -668,6 +785,7 @@ export async function scanCourse(
           originalFilename: emb.filename,
         },
         naming,
+        cleanup,
       );
       items.push({
         key: `${parentKey}:embed:${sha1(emb.url).slice(0, 10)}`,
@@ -700,6 +818,7 @@ export async function scanCourse(
           ext: `.${exported.ext}`,
         },
         naming,
+        cleanup,
       );
       items.push({
         key: `${parentKey}:link:${sha1(lnk.url).slice(0, 10)}`,
@@ -722,27 +841,10 @@ export async function scanCourse(
     });
   };
 
-  // 0. Course-level summary.
+  // 0. Course-level summary (merged directly into `<Course> Index.md` above `---`;
+  //    no standalone `_Course Summary.md` is generated — still extract embedded links/files).
   if (filters.summaries && domData.courseSummaryHtml.trim()) {
-    const md = htmlToMarkdown(domData.courseSummaryHtml, client.baseUrl, resolvedCourse.fullname);
-    if (md) {
-      items.push({
-        key: `course:${course.id}:course-summary`,
-        courseId: course.id,
-        courseName: resolvedCourse.fullname,
-        courseShortName: resolvedCourse.shortname,
-        sectionPath: [],
-        moduleType: 'course_summary',
-        kind: 'markdown',
-        title: `${resolvedCourse.fullname} — Course Summary`,
-        relativePath: '_Course Summary.md',
-        content: md,
-        contentHash: sha1(normalizeMoodleHtmlForHash(domData.courseSummaryHtml)),
-        sizeBytes: Buffer.byteLength(md, 'utf8'),
-        isMetaFile: true,
-      });
-      pushDescriptionLinks(domData.courseSummaryHtml, [], `course:${course.id}:course-summary`);
-    }
+    pushDescriptionLinks(domData.courseSummaryHtml, [], `course:${course.id}:course-summary`);
   }
 
   // 1. Section & subsection summaries (merged directly into `<Section> Index.md` above `---`;
@@ -764,8 +866,11 @@ export async function scanCourse(
     for (const label of domData.labels) {
       const secNode = sectionById.get(label.sectionId);
       const sectionPath = secNode ? secNode.pathParts : label.sectionPath;
-      const md = htmlToMarkdown(label.html, client.baseUrl);
-      if (!md) continue;
+      const rawMd = htmlToMarkdown(label.html, client.baseUrl);
+      if (!rawMd) continue;
+      const labelMoodleUrl =
+        secNode?.viewUrl ?? `${client.baseUrl}/course/view.php?id=${course.id}#module-${label.id}`;
+      const md = withMoodleSourceLink(rawMd, labelMoodleUrl, 'Open Section on Moodle');
       const fname = formatLayeredFileName(
         {
           courseName: resolvedCourse.fullname,
@@ -777,6 +882,7 @@ export async function scanCourse(
           ext: '.md',
         },
         naming,
+        cleanup,
       );
       items.push({
         key: `course:${course.id}:label:${label.id}`,
@@ -792,8 +898,9 @@ export async function scanCourse(
         kind: 'markdown',
         title: label.title,
         relativePath: joinRelativePath([...sectionPath, 'Notes', fname]),
+        url: labelMoodleUrl,
         content: md,
-        contentHash: sha1(normalizeMoodleHtmlForHash(label.html)),
+        contentHash: sha1(normalizeMoodleHtmlForHash(md)),
         sizeBytes: Buffer.byteLength(md, 'utf8'),
       });
       pushDescriptionLinks(
@@ -806,9 +913,105 @@ export async function scanCourse(
     }
   }
 
+  // Load existing course audit when skipKnownModules is enabled so static modules already on disk
+  // can be rehydrated without issuing redundant HTTP GET requests.
+  let existingAudit: CourseAuditFile | null = null;
+  const courseFolder = sanitizeSegment(resolvedCourse.fullname, { fallback: `course-${course.id}` });
+  if (options.skipKnownModules && options.outDir) {
+    existingAudit = await loadCourseAudit(options.outDir, courseFolder);
+  }
+  const currentFormatSig = computeFormatSignature(naming, linkFormat, cleanup);
+  const existingFormatSig = existingAudit
+    ? existingAudit.formatSignature ?? computeFormatSignature(existingAudit.naming, existingAudit.linkFormat ?? 'url')
+    : undefined;
+  const formatChangedSinceAudit = Boolean(existingAudit && existingFormatSig !== currentFormatSig);
+  const linkFormatChangedSinceAudit = Boolean(existingAudit && (existingAudit.linkFormat ?? 'url') !== linkFormat);
+
+  const useLongPaths = process.platform === 'win32';
+  const tryRehydrateKnownModule = async (mod: DiscoveredModule): Promise<ArchiveItem[] | null> => {
+    if (!existingAudit || !options.outDir || !STATIC_SKIPPABLE_MODULES.has(mod.module)) return null;
+    // If linkFormat changed (url <-> html), re-expand url modules so they upgrade to the new format cleanly.
+    if (mod.module === 'url' && linkFormatChangedSinceAudit) return null;
+    const exactKey = `course:${course.id}:${mod.module}:${mod.id}`;
+    const prefixKey = `${exactKey}:`;
+    const introKey = `course:${course.id}:${mod.module}-intro:${mod.id}`;
+    const matched: CourseAuditEntry[] = Object.values(existingAudit.items).filter(
+      (entry) =>
+        entry.status !== 'failed' &&
+        (entry.key === exactKey || entry.key.startsWith(prefixKey) || entry.key === introKey),
+    );
+    if (matched.length === 0) return null;
+    // Verify every archived file still exists on disk; if any is missing, re-fetch the module cleanly.
+    for (const entry of matched) {
+      try {
+        await fs.access(toFsPath(options.outDir, joinRelativePath([courseFolder, entry.localPath]), useLongPaths));
+      } catch {
+        return null;
+      }
+    }
+    const moduleFolder =
+      mod.module === 'folder' || mod.module === 'book' || mod.module === 'workshop'
+        ? formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup)
+        : undefined;
+    return matched.map((entry, idx) => {
+      let relativePath = entry.localPath;
+      // When naming customization changed (or legacy leading "_" metadata filename exists), compute upgraded target path.
+      const baseFile = entry.localPath.split('/').pop() ?? entry.title;
+      const isLegacyMeta = (LEGACY_UNDERSCORE_CONTENT_FILES as readonly string[]).includes(baseFile);
+      const isMeta =
+        isLegacyMeta ||
+        baseFile === ASSESSMENT_INSTRUCTIONS_FILENAME ||
+        baseFile === GRADED_FEEDBACK_FILENAME ||
+        baseFile === DESCRIPTION_FILENAME ||
+        baseFile === LESSON_FILENAME ||
+        baseFile === WORKSHOP_FILENAME;
+      if (formatChangedSinceAudit || isLegacyMeta) {
+        const normalizedMeta = isLegacyMeta ? baseFile.replace(/^_/, '') : baseFile;
+        const nextFile = isMeta
+          ? normalizedMeta
+          : formatLayeredFileName(
+              {
+                courseName: resolvedCourse.fullname,
+                courseShortName: resolvedCourse.shortname,
+                sectionTitle: mod.sectionTitle,
+                subsectionTitle: mod.subsectionTitle,
+                orderIndex: mod.module === 'page' || mod.module === 'url' ? mod.orderIndex : idx + 1,
+                siteTitle: entry.title,
+                originalFilename: entry.originalFilename ?? baseFile,
+                isMetaFile: isMeta,
+              },
+              naming,
+              cleanup,
+            );
+        relativePath = joinRelativePath([...mod.sectionPath, moduleFolder, nextFile]);
+      }
+      return {
+        key: entry.key,
+        courseId: course.id,
+        courseName: resolvedCourse.fullname,
+        courseShortName: resolvedCourse.shortname,
+        orderIndex: mod.module === 'page' || mod.module === 'url' ? mod.orderIndex : idx + 1,
+        sectionPath: mod.sectionPath,
+        sectionTitle: mod.sectionTitle,
+        subsectionTitle: mod.subsectionTitle,
+        moduleFolder,
+        moduleId: mod.id,
+        moduleType: mod.module,
+        kind: (entry.kind as ArchiveItem['kind']) || 'file',
+        title: entry.title,
+        relativePath,
+        url: entry.sourceUrl,
+        contentHash: entry.contentHash,
+        sizeBytes: entry.sizeBytes,
+      };
+    });
+  };
+
   // 3. Collect and expand course modules (bounded concurrency for fast scans while staying polite).
   const modulesToExpand: DiscoveredModule[] = [];
   const notedForms: NotedFormItem[] = [];
+  let inlineFoldersExtracted = 0;
+  let skippedKnownModules = 0;
   for (const mod of modules) {
     if (mod.module === 'label' || mod.rawModule === 'subsection') continue;
     // Note poll/form modules unlinked in Obsidian indexes without fetching or downloading them.
@@ -849,6 +1052,7 @@ export async function scanCourse(
           siteTitle: mod.name,
         },
         naming,
+        cleanup,
       );
       items.push({
         key: `course:${course.id}:resource:${mod.id}`,
@@ -873,7 +1077,7 @@ export async function scanCourse(
     if (!expandActivities) {
       const supported = ['folder', 'assign', 'page', 'url', 'quiz', 'book', 'forum', 'lesson', 'workshop'];
       if (supported.includes(mod.module)) {
-        const folderName = formatFolderSegment(mod.name, mod.orderIndex, naming);
+        const folderName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
         items.push({
           key: `course:${course.id}:${mod.module}:${mod.id}`,
           courseId: course.id,
@@ -895,7 +1099,41 @@ export async function scanCourse(
       continue;
     }
 
+    // Lossless optimization: if Moodle rendered this folder inline on /course/view.php, parse it with 0 extra HTTP requests.
+    if (mod.module === 'folder' && domData.inlineFolders.has(mod.id)) {
+      const inlineItems = parseFolderHtml(
+        domData.inlineFolders.get(mod.id)!,
+        client.baseUrl,
+        client.origin,
+        resolvedCourse,
+        mod,
+        naming,
+        cleanup,
+      );
+      if (inlineItems.length > 0) {
+        items.push(...inlineItems);
+        inlineFoldersExtracted += 1;
+        continue;
+      }
+    }
+
+    // Opt-in incremental optimization: skip re-fetching static modules already verified on disk.
+    const cachedItems = await tryRehydrateKnownModule(mod);
+    if (cachedItems) {
+      items.push(...cachedItems);
+      skippedKnownModules += 1;
+      continue;
+    }
+
     modulesToExpand.push(mod);
+  }
+  if (inlineFoldersExtracted > 0 || skippedKnownModules > 0) {
+    client.logger.info('scan', 'scan.requests-saved', {
+      courseId: course.id,
+      inlineFoldersExtracted,
+      skippedKnownModules,
+      remainingToExpand: modulesToExpand.length,
+    });
   }
 
   // Expand up to 4 activities concurrently while preserving Moodle display order in output.
@@ -910,25 +1148,33 @@ export async function scanCourse(
       try {
         let result: ArchiveItem[] = [];
         if (mod.module === 'folder') {
-          result = await expandFolder(client, resolvedCourse, mod, naming, signal);
+          result = await expandFolder(client, resolvedCourse, mod, naming, cleanup, signal);
         } else if (mod.module === 'assign') {
-          result = await expandAssignment(client, resolvedCourse, mod, naming, signal);
+          result = await expandAssignment(client, resolvedCourse, mod, naming, cleanup, signal);
         } else if (mod.module === 'page') {
-          result = await expandPage(client, resolvedCourse, mod, includeHtmlSnapshots, naming, signal);
+          result = await expandPage(client, resolvedCourse, mod, includeHtmlSnapshots, naming, cleanup, signal);
         } else if (mod.module === 'url') {
-          const linkItem = await expandLink(client, resolvedCourse, mod, linkFormat, naming, signal);
+          const linkItem = await expandLink(client, resolvedCourse, mod, linkFormat, naming, cleanup, signal);
           if (linkItem.url) knownExternalUrls.add(linkItem.url);
           result = [linkItem];
         } else if (mod.module === 'quiz') {
-          result = await expandQuiz(client, resolvedCourse, mod, naming, signal);
+          result = await expandQuiz(client, resolvedCourse, mod, naming, cleanup, signal);
         } else if (mod.module === 'book') {
-          result = await expandBook(client, resolvedCourse, mod, includeHtmlSnapshots, naming, signal);
+          result = await expandBook(client, resolvedCourse, mod, includeHtmlSnapshots, naming, cleanup, signal);
         } else if (mod.module === 'forum') {
-          result = await expandForum(client, resolvedCourse, mod, includeHtmlSnapshots, naming, signal);
+          result = await expandForum(client, resolvedCourse, mod, includeHtmlSnapshots, naming, cleanup, signal);
+          if (result.length === 0) {
+            notedForms.push({
+              sectionPath: mod.sectionPath,
+              title: mod.name,
+              moduleType: 'forum',
+              note: 'empty forum — no discussions yet',
+            });
+          }
         } else if (mod.module === 'lesson') {
-          result = await expandLesson(client, resolvedCourse, mod, naming, signal);
+          result = await expandLesson(client, resolvedCourse, mod, naming, cleanup, signal);
         } else if (mod.module === 'workshop') {
-          result = await expandWorkshop(client, resolvedCourse, mod, naming, signal);
+          result = await expandWorkshop(client, resolvedCourse, mod, naming, cleanup, signal);
         }
         expandedByIndex[idx] = result;
       } catch (err) {
@@ -951,12 +1197,38 @@ export async function scanCourse(
     if (batch) items.push(...batch);
   }
 
+  // Apply opted-in Markdown body/heading/prefix cleanup uniformly across all generated Markdown exports.
+  if (cleanup.cleanMarkdownBody || cleanup.cleanHeadingUnderscores || cleanup.cleanGluedPrefixes) {
+    for (const item of items) {
+      if (item.kind !== 'markdown' || !item.content) continue;
+      const cleaned = applyMarkdownCleanup(item.content, cleanup);
+      if (cleaned !== item.content) {
+        item.content = cleaned;
+        item.contentHash = sha1(normalizeMoodleHtmlForHash(cleaned));
+        item.sizeBytes = Buffer.byteLength(cleaned, 'utf8');
+      }
+    }
+  }
+
+  // Opt-in same-section Label-vs-Forum duplicate suppression (high similarity + no unique extra links/files).
+  let finalItems = items;
+  if (cleanup.dedupeSectionLabels) {
+    const deduped = deduplicateSectionLabels(items, notedForms);
+    finalItems = deduped.items;
+    if (deduped.suppressed > 0) {
+      client.logger.info('scan', 'scan.labels-deduplicated', {
+        courseId: course.id,
+        suppressed: deduped.suppressed,
+      });
+    }
+  }
+
   client.logger.info('scan', 'course.scan-complete', {
     courseId: course.id,
     courseName: resolvedCourse.fullname,
     source,
     expandActivities,
-    items: items.length,
+    items: finalItems.length,
     sections: sections.length,
     subsections: sections.filter((s) => s.isSubsection).length,
     notedForms: notedForms.length,
@@ -968,37 +1240,185 @@ export async function scanCourse(
     source,
     courseSummaryHtml: domData.courseSummaryHtml,
     sections,
-    items,
+    items: finalItems,
     notedForms,
     warnings,
     scannedAt: new Date().toISOString(),
   };
 }
 
-async function expandFolder(
-  client: MoodleClient,
+function normalizeTextForLabelCompare(markdown: string): string {
+  const withoutHeader = markdown
+    .replace(/^\[Open [^\]]+\]\(https?:\/\/[^)]+\)\s*\n+---\s*\n+/im, '')
+    .replace(/^#\s+[^\n]+\n+\[Open [^\]]+\]\(https?:\/\/[^)]+\)\s*\n+---\s*\n+/im, '')
+    .replace(/^\*By [^\n]+\*\s*$/gim, '');
+  return withoutHeader
+    .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1')
+    .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/[`*_#>~|[\]()]/g, ' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function extractBodyUrls(markdown: string, ownSourceUrl?: string): Set<string> {
+  const urls = new Set<string>();
+  for (const match of markdown.matchAll(/https?:\/\/[^\s)>"']+/gi)) {
+    const clean = match[0].replace(/[.,;:!?]+$/, '');
+    if (ownSourceUrl && clean === ownSourceUrl) continue;
+    urls.add(clean);
+  }
+  return urls;
+}
+
+/**
+ * Pure helper for opt-in same-section Label-vs-Forum duplicate suppression.
+ * Suppresses a Label note only when a Forum discussion post in the exact same section contains
+ * >=90% of its words and >=80% of its word bigrams, the Label is >=120 normalized chars (>=15 words),
+ * and the Label carries zero unique extra URLs or embedded child files/links.
+ */
+export function deduplicateSectionLabels(
+  items: ArchiveItem[],
+  notedForms: NotedFormItem[],
+): { items: ArchiveItem[]; suppressed: number } {
+  const forumsBySection = new Map<
+    string,
+    Array<{ title: string; wordCounts: Map<string, number>; bigrams: Set<string>; urls: Set<string> }>
+  >();
+
+  for (const item of items) {
+    if (item.moduleType !== 'forum' || item.kind !== 'markdown' || !item.content) continue;
+    if (item.key.includes(':forum-intro:')) continue;
+    const norm = normalizeTextForLabelCompare(item.content);
+    const words = norm.match(/[a-z0-9]{2,}/g) ?? [];
+    if (words.length < 15) continue;
+    const wordCounts = new Map<string, number>();
+    for (const w of words) wordCounts.set(w, (wordCounts.get(w) ?? 0) + 1);
+    const bigrams = new Set<string>();
+    for (let i = 0; i < words.length - 1; i += 1) {
+      bigrams.add(`${words[i]} ${words[i + 1]}`);
+    }
+    const sk = item.sectionPath.join('/');
+    const list = forumsBySection.get(sk) ?? [];
+    list.push({ title: item.title, wordCounts, bigrams, urls: extractBodyUrls(item.content, item.url) });
+    forumsBySection.set(sk, list);
+  }
+
+  if (forumsBySection.size === 0) return { items, suppressed: 0 };
+
+  // Detect any label that spawned embedded files or links so we never hide unique attachments.
+  const labelsWithChildren = new Set<string>();
+  for (const item of items) {
+    const idx = item.key.indexOf(':label:');
+    if (idx === -1) continue;
+    const afterLabel = item.key.slice(idx + ':label:'.length);
+    if (afterLabel.includes(':')) {
+      const parentKey = item.key.slice(0, idx + ':label:'.length + afterLabel.indexOf(':'));
+      labelsWithChildren.add(parentKey);
+    }
+  }
+
+  const kept: ArchiveItem[] = [];
+  let suppressed = 0;
+
+  for (const item of items) {
+    if (item.moduleType !== 'label' || item.kind !== 'markdown' || !item.content) {
+      kept.push(item);
+      continue;
+    }
+    const candidates = forumsBySection.get(item.sectionPath.join('/'));
+    if (!candidates || candidates.length === 0 || labelsWithChildren.has(item.key)) {
+      kept.push(item);
+      continue;
+    }
+
+    const norm = normalizeTextForLabelCompare(item.content);
+    const words = norm.match(/[a-z0-9]{2,}/g) ?? [];
+    if (norm.length < 120 || words.length < 15) {
+      kept.push(item);
+      continue;
+    }
+
+    const labelUrls = extractBodyUrls(item.content, item.url);
+    const labelWordCounts = new Map<string, number>();
+    for (const w of words) labelWordCounts.set(w, (labelWordCounts.get(w) ?? 0) + 1);
+
+    let matchedForumTitle: string | null = null;
+    for (const forum of candidates) {
+      // Safety guardrail: every body URL in the label must also appear in the forum post.
+      let hasUniqueUrl = false;
+      for (const u of labelUrls) {
+        if (!forum.urls.has(u)) {
+          hasUniqueUrl = true;
+          break;
+        }
+      }
+      if (hasUniqueUrl) continue;
+
+      let matchedWords = 0;
+      for (const [w, cnt] of labelWordCounts.entries()) {
+        matchedWords += Math.min(cnt, forum.wordCounts.get(w) ?? 0);
+      }
+      const wordContainment = matchedWords / words.length;
+      if (wordContainment < 0.9) continue;
+
+      let matchedBigrams = 0;
+      for (let i = 0; i < words.length - 1; i += 1) {
+        if (forum.bigrams.has(`${words[i]} ${words[i + 1]}`)) matchedBigrams += 1;
+      }
+      const bigramContainment = matchedBigrams / Math.max(1, words.length - 1);
+      if (bigramContainment >= 0.8) {
+        matchedForumTitle = forum.title;
+        break;
+      }
+    }
+
+    if (matchedForumTitle) {
+      suppressed += 1;
+      notedForms.push({
+        sectionPath: item.sectionPath,
+        title: item.title,
+        moduleType: 'label',
+        note: `duplicate of forum post "${matchedForumTitle}"`,
+      });
+    } else {
+      kept.push(item);
+    }
+  }
+
+  return { items: kept, suppressed };
+}
+
+export function parseFolderHtml(
+  html: string,
+  baseUrl: string,
+  origin: string,
   course: CourseSummary,
   mod: DiscoveredModule,
   naming: NamingSettings,
-  signal?: AbortSignal,
-): Promise<ArchiveItem[]> {
-  const { text } = await client.getText(mod.url!, signal);
-  const $ = cheerio.load(text);
-  const folderName = formatFolderSegment(mod.name, mod.orderIndex, naming);
-  const root = $('.foldertree').first().length > 0 ? $('.foldertree').first() : $('#region-main');
+  cleanup?: Partial<CleanupSettings>,
+): ArchiveItem[] {
+  const $ = cheerio.load(html);
+  const folderName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
+  const links =
+    $('.foldertree').first().length > 0
+      ? $('.foldertree').first().find('a[href*="/pluginfile.php/"]')
+      : $('#region-main').length > 0
+        ? $('#region-main').find('a[href*="/pluginfile.php/"]')
+        : $('a[href*="/pluginfile.php/"]');
   const found = new Map<string, ArchiveItem>();
   let fileIdx = 0;
 
-  root.find('a[href*="/pluginfile.php/"]').each((_, el) => {
+  links.each((_, el) => {
     const href = $(el).attr('href');
     if (!href) return;
     let url: URL;
     try {
-      url = new URL(href, client.baseUrl);
+      url = new URL(href, baseUrl);
     } catch {
       return;
     }
-    if (url.origin !== client.origin) return;
+    if (url.origin !== origin) return;
     const match = url.pathname.match(FOLDER_PATTERN);
     if (!match?.[1]) return;
     const cleanUrl = `${url.origin}${url.pathname}`;
@@ -1019,6 +1439,7 @@ async function expandFolder(
         originalFilename: origName,
       },
       naming,
+      cleanup,
     );
 
     found.set(cleanUrl, {
@@ -1042,8 +1463,9 @@ async function expandFolder(
 
   const introHtml = $('.activity-description, #intro').first().html() || '';
   if (introHtml.trim()) {
-    const md = htmlToMarkdown(introHtml, client.baseUrl, mod.name);
-    if (md) {
+    const rawMd = htmlToMarkdown(introHtml, baseUrl, mod.name);
+    if (rawMd) {
+      const md = withMoodleSourceLink(rawMd, mod.url, 'Open Folder on Moodle');
       found.set(`${mod.url}#intro`, {
         key: `course:${course.id}:folder-intro:${mod.id}`,
         courseId: course.id,
@@ -1055,9 +1477,10 @@ async function expandFolder(
         moduleType: 'folder',
         kind: 'markdown',
         title: `${mod.name} — Description`,
-        relativePath: joinRelativePath([...mod.sectionPath, folderName, '_Description.md']),
+        relativePath: joinRelativePath([...mod.sectionPath, folderName, DESCRIPTION_FILENAME]),
+        url: mod.url,
         content: md,
-        contentHash: sha1(normalizeMoodleHtmlForHash(introHtml)),
+        contentHash: sha1(normalizeMoodleHtmlForHash(md)),
         sizeBytes: Buffer.byteLength(md, 'utf8'),
         isMetaFile: true,
       });
@@ -1065,6 +1488,18 @@ async function expandFolder(
   }
 
   return Array.from(found.values());
+}
+
+async function expandFolder(
+  client: MoodleClient,
+  course: CourseSummary,
+  mod: DiscoveredModule,
+  naming: NamingSettings,
+  cleanup: CleanupSettings,
+  signal?: AbortSignal,
+): Promise<ArchiveItem[]> {
+  const { text } = await client.getText(mod.url!, signal);
+  return parseFolderHtml(text, client.baseUrl, client.origin, course, mod, naming, cleanup);
 }
 
 export interface ParsedAssignment {
@@ -1254,11 +1689,12 @@ async function expandAssignment(
   course: CourseSummary,
   mod: DiscoveredModule,
   naming: NamingSettings,
+  cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
   const { text } = await client.getText(mod.url!, signal);
   const parsed = parseAssignmentHtml(text, mod.name, client.baseUrl, client.origin);
-  const assignName = formatFolderSegment(mod.name, mod.orderIndex, naming);
+  const assignName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const results: ArchiveItem[] = [];
 
   const assessmentMeta = {
@@ -1269,6 +1705,7 @@ async function expandAssignment(
   };
 
   if (parsed.instructionsMd) {
+    const instrWithLink = withMoodleSourceLink(parsed.instructionsMd, mod.url, 'Open Assignment on Moodle');
     results.push({
       key: `course:${course.id}:assign-instructions:${mod.id}`,
       courseId: course.id,
@@ -1280,16 +1717,18 @@ async function expandAssignment(
       moduleType: 'assign',
       kind: 'markdown',
       title: `${mod.name} — Instructions`,
-      relativePath: joinRelativePath([...mod.sectionPath, assignName, '_Assessment Instructions.md']),
-      content: parsed.instructionsMd,
-      contentHash: parsed.instructionsHash,
-      sizeBytes: Buffer.byteLength(parsed.instructionsMd, 'utf8'),
+      relativePath: joinRelativePath([...mod.sectionPath, assignName, ASSESSMENT_INSTRUCTIONS_FILENAME]),
+      url: mod.url,
+      content: instrWithLink,
+      contentHash: sha1(normalizeMoodleHtmlForHash(instrWithLink)),
+      sizeBytes: Buffer.byteLength(instrWithLink, 'utf8'),
       isMetaFile: true,
       assessmentMeta,
     });
   }
 
   if (parsed.feedbackMd) {
+    const fbWithLink = withMoodleSourceLink(parsed.feedbackMd, mod.url, 'Open Assignment on Moodle');
     results.push({
       key: `course:${course.id}:assign-feedback:${mod.id}`,
       courseId: course.id,
@@ -1301,10 +1740,11 @@ async function expandAssignment(
       moduleType: 'assign',
       kind: 'markdown',
       title: `${mod.name} — Graded Feedback`,
-      relativePath: joinRelativePath([...mod.sectionPath, assignName, '_Graded Feedback.md']),
-      content: parsed.feedbackMd,
-      contentHash: parsed.feedbackHash,
-      sizeBytes: Buffer.byteLength(parsed.feedbackMd, 'utf8'),
+      relativePath: joinRelativePath([...mod.sectionPath, assignName, GRADED_FEEDBACK_FILENAME]),
+      url: mod.url,
+      content: fbWithLink,
+      contentHash: sha1(normalizeMoodleHtmlForHash(fbWithLink)),
+      sizeBytes: Buffer.byteLength(fbWithLink, 'utf8'),
       isMetaFile: true,
       assessmentMeta,
     });
@@ -1327,6 +1767,7 @@ async function expandAssignment(
         originalFilename: origName,
       },
       naming,
+      cleanup,
     );
     const cleanUrl = att.url.replace(/\?forcedownload=1$/, '');
     results.push({
@@ -1355,6 +1796,7 @@ async function expandPage(
   mod: DiscoveredModule,
   includeHtmlSnapshots: boolean,
   naming: NamingSettings,
+  cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
   const { text } = await client.getText(mod.url!, signal);
@@ -1374,9 +1816,11 @@ async function expandPage(
       ext: '.md',
     },
     naming,
+    cleanup,
   );
-  const md = htmlToMarkdown(innerHtml, client.baseUrl, mod.name);
-  const hash = sha1(normalizeMoodleHtmlForHash(innerHtml));
+  const rawMd = htmlToMarkdown(innerHtml, client.baseUrl, mod.name);
+  const md = withMoodleSourceLink(rawMd, mod.url, 'Open Page on Moodle');
+  const hash = sha1(normalizeMoodleHtmlForHash(md));
   const out: ArchiveItem[] = [
     {
       key: `course:${course.id}:page:${mod.id}:md`,
@@ -1390,6 +1834,7 @@ async function expandPage(
       kind: 'markdown',
       title: mod.name,
       relativePath: joinRelativePath([...mod.sectionPath, mdName]),
+      url: mod.url,
       content: md,
       contentHash: hash,
       sizeBytes: Buffer.byteLength(md, 'utf8'),
@@ -1408,6 +1853,7 @@ async function expandPage(
         ext: '.html',
       },
       naming,
+      cleanup,
     );
     const htmlDoc = buildStandaloneHtml(mod.name, innerHtml, client.baseUrl, collectStylesheetHrefs($, client.baseUrl));
     out.push({
@@ -1437,6 +1883,7 @@ async function expandLink(
   mod: DiscoveredModule,
   linkFormat: 'url' | 'html',
   naming: NamingSettings,
+  cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem> {
   let targetUrl = mod.url!;
@@ -1455,6 +1902,14 @@ async function expandLink(
   }
 
   const exported = buildLinkExport(mod.name, targetUrl, linkFormat);
+  let linkTitle = mod.name;
+  if (/^https?:\/\//i.test(linkTitle.trim())) {
+    try {
+      linkTitle = readableLinkLabel(linkTitle, new URL(targetUrl));
+    } catch {
+      // keep original title
+    }
+  }
   const linkName = formatLayeredFileName(
     {
       courseName: course.fullname,
@@ -1462,10 +1917,11 @@ async function expandLink(
       sectionTitle: mod.sectionTitle,
       subsectionTitle: mod.subsectionTitle,
       orderIndex: mod.orderIndex,
-      siteTitle: mod.name,
+      siteTitle: linkTitle,
       ext: `.${exported.ext}`,
     },
     naming,
+    cleanup,
   );
   return {
     key: `course:${course.id}:url:${mod.id}`,
@@ -1491,6 +1947,7 @@ async function expandQuiz(
   course: CourseSummary,
   mod: DiscoveredModule,
   naming: NamingSettings,
+  cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
   const { text } = await client.getText(mod.url!, signal);
@@ -1500,7 +1957,7 @@ async function expandQuiz(
     return [];
   }
 
-  const quizName = formatFolderSegment(mod.name, mod.orderIndex, naming);
+  const quizName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const styles = collectStylesheetHrefs($, client.baseUrl);
   const reviewUrls: string[] = [];
   const reviewSet = new Set<string>();
@@ -1587,11 +2044,12 @@ async function expandBook(
   mod: DiscoveredModule,
   includeHtmlSnapshots: boolean,
   naming: NamingSettings,
+  cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
   const { text } = await client.getText(mod.url!, signal);
   const $ = cheerio.load(text);
-  const bookName = formatFolderSegment(mod.name, mod.orderIndex, naming);
+  const bookName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const chapterLinks: Array<{ url: string; title: string }> = [];
   const seen = new Set<string>();
 
@@ -1625,9 +2083,11 @@ async function expandBook(
         ext: '.md',
       },
       { ...naming, indexFiles: true },
+      cleanup,
     );
-    const md = htmlToMarkdown(contentHtml, client.baseUrl, chapter.title);
-    const hash = sha1(normalizeMoodleHtmlForHash(contentHtml));
+    const rawMd = htmlToMarkdown(contentHtml, client.baseUrl, chapter.title);
+    const md = withMoodleSourceLink(rawMd, chapter.url, 'Open Chapter on Moodle');
+    const hash = sha1(normalizeMoodleHtmlForHash(md));
 
     out.push({
       key: `course:${course.id}:book:${mod.id}:ch-${i + 1}:md`,
@@ -1642,6 +2102,7 @@ async function expandBook(
       kind: 'markdown',
       title: `${mod.name} — ${chapter.title}`,
       relativePath: joinRelativePath([...mod.sectionPath, bookName, chMdName]),
+      url: chapter.url,
       content: md,
       contentHash: hash,
       sizeBytes: Buffer.byteLength(md, 'utf8'),
@@ -1684,36 +2145,13 @@ async function expandForum(
   mod: DiscoveredModule,
   includeHtmlSnapshots: boolean,
   naming: NamingSettings,
+  cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
   const { text } = await client.getText(mod.url!, signal);
   const $ = cheerio.load(text);
-  const forumName = formatFolderSegment(mod.name, mod.orderIndex, naming);
+  const forumName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const out: ArchiveItem[] = [];
-
-  const introHtml = $('#intro, .activity-description').first().html() || '';
-  if (introHtml.trim()) {
-    const md = htmlToMarkdown(introHtml, client.baseUrl, mod.name);
-    if (md) {
-      out.push({
-        key: `course:${course.id}:forum-intro:${mod.id}`,
-        courseId: course.id,
-        courseName: course.fullname,
-        courseShortName: course.shortname,
-        sectionPath: mod.sectionPath,
-        moduleFolder: forumName,
-        moduleId: mod.id,
-        moduleType: 'forum',
-        kind: 'markdown',
-        title: `${mod.name} — Description`,
-        relativePath: joinRelativePath([...mod.sectionPath, forumName, '_Description.md']),
-        content: md,
-        contentHash: sha1(normalizeMoodleHtmlForHash(introHtml)),
-        sizeBytes: Buffer.byteLength(md, 'utf8'),
-        isMetaFile: true,
-      });
-    }
-  }
 
   const discussions: Array<{ id: string; url: string; title: string }> = [];
   const seen = new Set<string>();
@@ -1728,6 +2166,41 @@ async function expandForum(
     discussions.push({ id: dId, url: abs, title });
   });
 
+  const introHtml = $('#intro, .activity-description').first().html() || '';
+  const introPlain = cleanLabel(introHtml);
+  const isBoilerplateIntro = !introPlain || DEFAULT_FORUM_BOILERPLATE_RE.test(introPlain);
+
+  // Skip creating an empty folder with only Moodle's default "General news and announcements" boilerplate
+  // when the forum has zero discussions (common duplicate-template artifact on Moodle courses).
+  if (discussions.length === 0 && isBoilerplateIntro) {
+    return [];
+  }
+
+  if (introHtml.trim()) {
+    const rawMd = htmlToMarkdown(introHtml, client.baseUrl, mod.name);
+    if (rawMd) {
+      const md = withMoodleSourceLink(rawMd, mod.url, 'Open Forum on Moodle');
+      out.push({
+        key: `course:${course.id}:forum-intro:${mod.id}`,
+        courseId: course.id,
+        courseName: course.fullname,
+        courseShortName: course.shortname,
+        sectionPath: mod.sectionPath,
+        moduleFolder: forumName,
+        moduleId: mod.id,
+        moduleType: 'forum',
+        kind: 'markdown',
+        title: `${mod.name} — Description`,
+        relativePath: joinRelativePath([...mod.sectionPath, forumName, DESCRIPTION_FILENAME]),
+        url: mod.url,
+        content: md,
+        contentHash: sha1(normalizeMoodleHtmlForHash(md)),
+        sizeBytes: Buffer.byteLength(md, 'utf8'),
+        isMetaFile: true,
+      });
+    }
+  }
+
   // Cap per-forum fetches at 40 threads to stay polite on busy announcement/Q&A forums.
   for (let i = 0; i < Math.min(discussions.length, 40); i += 1) {
     const disc = discussions[i]!;
@@ -1735,19 +2208,41 @@ async function expandForum(
       const discRes = await client.getText(disc.url, signal);
       const d$ = cheerio.load(discRes.text);
       const posts: string[] = [];
-      d$('article.forum-post-container, .forumpost').each((_, postEl) => {
+      const normTitle = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+      const discTitleNorm = normTitle(disc.title);
+
+      d$('article.forum-post-container, .forumpost').each((postIdx, postEl) => {
         const post = d$(postEl);
         const subject = cleanLabel(post.find('[data-region-content="forum-post-core-subject"], .subject').first().text());
         const author = cleanLabel(post.find('a[href*="/user/view.php"], .author').first().text());
-        const bodyHtml = post.find('.post-content-container, .posting, [data-region-content="forum-post-core-body"]').first().html() || '';
-        const bodyMd = htmlToMarkdown(bodyHtml, client.baseUrl);
+        const bodyEl = post.find('.post-content-container, .posting, [data-region-content="forum-post-core-body"]').first().clone();
+        // Strip Moodle 4.x header/action chrome that can nest inside the post container.
+        bodyEl.find('.header, .author-info, .post-actions, .commands').remove();
+        let bodyMd = htmlToMarkdown(bodyEl.html() || '', client.baseUrl).trim();
         if (!bodyMd) return;
-        const header = [subject ? `## ${subject}` : '## Post', author ? `*By ${author}*` : ''].filter(Boolean).join('\n');
-        posts.push(`${header}\n\n${bodyMd}`);
+
+        // Remove duplicate leading heading if the post body repeats the discussion/post subject.
+        const bodyLines = bodyMd.split('\n');
+        const firstHeading = bodyLines[0]?.match(/^#{1,6}\s+(.+)$/)?.[1];
+        if (firstHeading && (normTitle(firstHeading) === discTitleNorm || (subject && normTitle(firstHeading) === normTitle(subject)))) {
+          bodyMd = bodyLines.slice(1).join('\n').replace(/^\n+/, '').trim();
+        }
+        if (!bodyMd) return;
+
+        const sameAsDiscTitle = !subject || normTitle(subject) === discTitleNorm;
+        const bodyAlreadyHasAuthor = Boolean(author && new RegExp(`^by\\s+\\[?${author.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`, 'i').test(bodyMd));
+        const headerLines: string[] = [];
+        if (!sameAsDiscTitle || postIdx > 0) {
+          headerLines.push(`## ${subject || `Reply ${postIdx}`}`);
+        }
+        if (author && !bodyAlreadyHasAuthor) {
+          headerLines.push(`*By ${author}*`);
+        }
+        posts.push(headerLines.length > 0 ? `${headerLines.join('\n')}\n\n${bodyMd}` : bodyMd);
       });
 
       if (posts.length === 0) continue;
-      const md = `# ${disc.title}\n\n${posts.join('\n---\n\n')}`;
+      const md = withMoodleSourceLink(`# ${disc.title}\n\n${posts.join('\n\n---\n\n')}\n`, disc.url, 'Open Discussion on Moodle');
       const fname = formatLayeredFileName(
         {
           courseName: course.fullname,
@@ -1759,6 +2254,7 @@ async function expandForum(
           ext: '.md',
         },
         naming,
+        cleanup,
       );
       const hash = sha1(normalizeMoodleHtmlForHash(md));
       out.push({
@@ -1774,6 +2270,7 @@ async function expandForum(
         kind: 'markdown',
         title: `${mod.name} — ${disc.title}`,
         relativePath: joinRelativePath([...mod.sectionPath, forumName, fname]),
+        url: disc.url,
         content: md,
         contentHash: hash,
         sizeBytes: Buffer.byteLength(md, 'utf8'),
@@ -1813,9 +2310,10 @@ async function expandLesson(
   course: CourseSummary,
   mod: DiscoveredModule,
   naming: NamingSettings,
+  cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
-  const lessonName = formatFolderSegment(mod.name, mod.orderIndex, naming);
+  const lessonName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const visited = new Set<string>();
   const pages: string[] = [];
   let nextUrl: string | undefined = mod.url!;
@@ -1838,7 +2336,7 @@ async function expandLesson(
   }
 
   if (pages.length === 0) return [];
-  const fullMd = `# ${mod.name}\n\n${pages.join('\n---\n\n')}`;
+  const fullMd = withMoodleSourceLink(`# ${mod.name}\n\n${pages.join('\n---\n\n')}\n`, mod.url, 'Open Lesson on Moodle');
   return [
     {
       key: `course:${course.id}:lesson:${mod.id}:md`,
@@ -1852,7 +2350,8 @@ async function expandLesson(
       moduleType: 'lesson',
       kind: 'markdown',
       title: `${mod.name} — Lesson`,
-      relativePath: joinRelativePath([...mod.sectionPath, lessonName, '_Lesson.md']),
+      relativePath: joinRelativePath([...mod.sectionPath, lessonName, LESSON_FILENAME]),
+      url: mod.url,
       content: fullMd,
       contentHash: sha1(normalizeMoodleHtmlForHash(fullMd)),
       sizeBytes: Buffer.byteLength(fullMd, 'utf8'),
@@ -1866,18 +2365,20 @@ async function expandWorkshop(
   course: CourseSummary,
   mod: DiscoveredModule,
   naming: NamingSettings,
+  cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
   const { text } = await client.getText(mod.url!, signal);
   const $ = cheerio.load(text);
-  const workshopName = formatFolderSegment(mod.name, mod.orderIndex, naming);
+  const workshopName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const out: ArchiveItem[] = [];
 
   const main = $('#region-main [role="main"]').first().length > 0 ? $('#region-main [role="main"]').first() : $('#region-main');
   const mainHtml = main.html() || '';
   if (mainHtml.trim()) {
-    const md = htmlToMarkdown(mainHtml, client.baseUrl, mod.name);
-    if (md) {
+    const rawMd = htmlToMarkdown(mainHtml, client.baseUrl, mod.name);
+    if (rawMd) {
+      const md = withMoodleSourceLink(rawMd, mod.url, 'Open Workshop on Moodle');
       out.push({
         key: `course:${course.id}:workshop:${mod.id}:md`,
         courseId: course.id,
@@ -1889,9 +2390,10 @@ async function expandWorkshop(
         moduleType: 'workshop',
         kind: 'markdown',
         title: `${mod.name} — Workshop`,
-        relativePath: joinRelativePath([...mod.sectionPath, workshopName, '_Workshop.md']),
+        relativePath: joinRelativePath([...mod.sectionPath, workshopName, WORKSHOP_FILENAME]),
+        url: mod.url,
         content: md,
-        contentHash: sha1(normalizeMoodleHtmlForHash(mainHtml)),
+        contentHash: sha1(normalizeMoodleHtmlForHash(md)),
         sizeBytes: Buffer.byteLength(md, 'utf8'),
         isMetaFile: true,
       });
@@ -1929,6 +2431,7 @@ async function expandWorkshop(
         originalFilename: origName,
       },
       naming,
+      cleanup,
     );
     out.push({
       key: `course:${course.id}:workshop:${mod.id}:${sha1(cleanUrl).slice(0, 12)}`,

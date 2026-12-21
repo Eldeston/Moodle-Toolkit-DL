@@ -63,6 +63,8 @@ export function sanitizeSegment(
   let cleaned = cleanLabel(raw)
     .normalize('NFKC')
     .replace(INVALID_CHARS_RE, '_')
+    // Strip Obsidian/URL anchor characters (# and ^) so filenames never break Markdown/Obsidian links (e.g. "Slide#1" -> "Slide 1").
+    .replace(/[#\^]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim()
     .replace(/^[.\s]+|[.\s]+$/g, '');

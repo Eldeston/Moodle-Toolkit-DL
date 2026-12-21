@@ -1,13 +1,16 @@
 import * as cheerio from 'cheerio';
-import { createWriteStream } from 'node:fs';
+import crypto from 'node:crypto';
+import { createReadStream, createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { Readable } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { detectAccessWarning, extractPageTitle, isLoginPageHtml, type MoodleClient } from './client.js';
 import { describeError, redactUrl } from './logger.js';
 import {
+  COURSE_AUDIT_FILENAME,
+  computeFormatSignature,
   loadCourseAudit,
   loadManifest,
   saveCourseAudit,
@@ -16,17 +19,50 @@ import {
   type CourseAuditEntry,
   type CourseAuditFile,
 } from './manifest.js';
-import { buildObsidianIndexes, writeObsidianIndexes } from './obsidian.js';
-import { formatLayeredFileName, resolveNamingSettings } from './naming.js';
-import { ensureUniqueRelativePath, joinRelativePath, safeDecodeSegment, sanitizeSegment, toFsPath } from './paths.js';
+import {
+  LEGACY_COURSE_SUMMARY_FILENAME,
+  LEGACY_INDEX_FILENAME,
+  LEGACY_SECTION_SUMMARY_FILENAME,
+  buildObsidianIndexes,
+  writeObsidianIndexes,
+} from './obsidian.js';
+import { LEGACY_UNDERSCORE_CONTENT_FILES } from './scanner.js';
+import { formatLayeredFileName, isCodeOrDataExtension, resolveCleanupSettings, resolveNamingSettings } from './naming.js';
+import { ensureUniqueRelativePath, isPathInside, joinRelativePath, safeDecodeSegment, sanitizeSegment, toFsPath } from './paths.js';
 import type {
   ArchiveItem,
   ArchiveManifest,
+  CleanupSettings,
   CourseScanResult,
   DryRunCourseReport,
+  DuplicateGroupReport,
+  ManifestEntry,
+  NamingSettings,
   SyncOptions,
   SyncSummary,
 } from './types.js';
+
+class FileSizeLimitError extends Error {
+  readonly actualBytes: number;
+  readonly limitBytes: number;
+  constructor(actualBytes: number, limitBytes: number) {
+    const actualMb = (actualBytes / 1_048_576).toFixed(1);
+    const limitMb = (limitBytes / 1_048_576).toFixed(1);
+    super(`File size (${actualMb} MiB) exceeds configured limit (${limitMb} MiB)`);
+    this.name = 'FileSizeLimitError';
+    this.actualBytes = actualBytes;
+    this.limitBytes = limitBytes;
+  }
+}
+
+const VALID_FILE_EXT_RE = /\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,10}$/;
+const LEGACY_GENERATED_FILENAMES = new Set<string>([
+  LEGACY_INDEX_FILENAME,
+  LEGACY_SECTION_SUMMARY_FILENAME,
+  LEGACY_COURSE_SUMMARY_FILENAME,
+  ...LEGACY_UNDERSCORE_CONTENT_FILES,
+]);
+const COLLISION_COPY_RE = /^(.+)\s+\((\d+)\)(\.[A-Za-z0-9]{1,10})?$/;
 
 const DOWNLOAD_TIMEOUT_MS = 180_000;
 
@@ -88,7 +124,7 @@ function decodeContentDispositionName(
     }
   }
   let sanitized = sanitizeSegment(rawName, { isFile: true, fallback: 'file' });
-  const hasExt = /\.[A-Za-z0-9]{1,10}$/.test(sanitized);
+  const hasExt = /\.(?=[A-Za-z0-9]*[A-Za-z])[A-Za-z0-9]{1,10}$/.test(sanitized);
   if (!hasExt) {
     const inferred = inferExtensionFromContentType(contentType);
     if (inferred) sanitized = sanitizeSegment(`${sanitized}${inferred}`, { isFile: true, fallback: 'file' });
@@ -154,9 +190,199 @@ export function extractResourceDownloadUrl(html: string, pageUrl: string, origin
   return null;
 }
 
-export function buildCourseReport(scan: CourseScanResult, manifest: ArchiveManifest): DryRunCourseReport {
+/**
+ * Compute the desired POSIX relative path for an item under the active NamingSettings.
+ * For `filenameFromResponse` items that were already downloaded once, uses the saved
+ * `originalFilename` (or existing basename) so we can rename locally without re-downloading.
+ */
+export function computeDesiredRelativePath(
+  item: ArchiveItem,
+  courseFolder: string,
+  existing: ManifestEntry | undefined,
+  naming: NamingSettings,
+  cleanup?: Partial<CleanupSettings>,
+): { desiredRel: string; hasBrokenExtension: boolean } {
+  const baseRel = joinRelativePath([courseFolder, item.relativePath]);
+  if (!item.filenameFromResponse) {
+    return { desiredRel: baseRel, hasBrokenExtension: false };
+  }
+  if (!existing) {
+    return { desiredRel: baseRel, hasBrokenExtension: false };
+  }
+  const existingBase = path.posix.basename(existing.relativePath);
+  const origCandidate = existing.originalFilename || existingBase;
+  const hasBrokenExtension = item.kind === 'file' && !VALID_FILE_EXT_RE.test(origCandidate);
+  if (hasBrokenExtension) {
+    return { desiredRel: baseRel, hasBrokenExtension: true };
+  }
+  const formattedName = formatLayeredFileName(
+    {
+      courseName: item.courseName,
+      courseShortName: item.courseShortName,
+      sectionTitle: item.sectionTitle,
+      subsectionTitle: item.subsectionTitle,
+      orderIndex: item.orderIndex,
+      siteTitle: item.title,
+      originalFilename: origCandidate,
+      isMetaFile: item.isMetaFile,
+    },
+    naming,
+    cleanup,
+  );
+  const dirPart = baseRel.includes('/') ? baseRel.slice(0, baseRel.lastIndexOf('/')) : '';
+  return { desiredRel: joinRelativePath([dirPart, formattedName]), hasBrokenExtension: false };
+}
+
+/** Rename/move a file safely, handling Windows case-only renames via an intermediate temp path. */
+async function moveFileSafe(oldAbs: string, newAbs: string): Promise<void> {
+  if (oldAbs === newAbs) return;
+  await fs.mkdir(path.dirname(newAbs), { recursive: true });
+  if (process.platform === 'win32' && oldAbs.toLowerCase() === newAbs.toLowerCase()) {
+    const tmp = `${oldAbs}.renaming-${Date.now()}.tmp`;
+    await fs.rename(oldAbs, tmp);
+    await fs.rename(tmp, newAbs);
+    return;
+  }
+  await fs.rename(oldAbs, newAbs);
+}
+
+async function sha1File(absPath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha1');
+    const stream = createReadStream(absPath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+/**
+ * Purge superseded paths, legacy generated files (`_Index.md`, `_Section Summary.md`, `_Course Summary.md`),
+ * verified byte-identical collision duplicates (`file (2).ext` matching `file.ext`), and empty leftover folders
+ * strictly inside a synced course directory. Never touches unrelated user files outside the course or non-duplicate files.
+ */
+async function purgeCourseStaleAndDuplicates(
+  outDir: string,
+  courseFolder: string,
+  activeRelPaths: Set<string>,
+  supersededRelPaths: Set<string>,
+  useLongPaths: boolean,
+  logger: MoodleClient['logger'],
+): Promise<number> {
+  let purged = 0;
+  const coursePrefix = `${courseFolder}/`.toLowerCase();
+  const activeLower = new Set(Array.from(activeRelPaths, (p) => p.toLowerCase()));
+
+  // 1. Delete superseded old paths from items that migrated/upgraded to a new path.
+  for (const oldRel of supersededRelPaths) {
+    if (!oldRel.toLowerCase().startsWith(coursePrefix)) continue;
+    if (activeLower.has(oldRel.toLowerCase())) continue;
+    try {
+      const abs = toFsPath(outDir, oldRel, useLongPaths);
+      await fs.rm(abs, { force: true });
+      purged += 1;
+      logger.info('sync', 'purge.superseded', { path: oldRel });
+    } catch {
+      // Ignore already-gone or invalid paths.
+    }
+  }
+
+  // 2. Walk the course directory to remove legacy generated files, verified byte-identical `(2)` duplicates, and empty dirs.
+  const courseRootAbs = path.resolve(outDir, courseFolder);
+  if (!isPathInside(outDir, courseRootAbs)) return purged;
+
+  const walk = async (dirAbs: string, relDir: string): Promise<boolean> => {
+    let entries;
+    try {
+      entries = await fs.readdir(dirAbs, { withFileTypes: true });
+    } catch {
+      return false;
+    }
+
+    const fileMap = new Map<string, string>(); // lower name -> actual name
+    for (const ent of entries) {
+      if (ent.isFile()) fileMap.set(ent.name.toLowerCase(), ent.name);
+    }
+
+    for (const ent of entries) {
+      const childAbs = path.join(dirAbs, ent.name);
+      const childRel = joinRelativePath([relDir, ent.name]);
+      if (ent.isDirectory()) {
+        const isEmpty = await walk(childAbs, childRel);
+        if (isEmpty && childAbs !== courseRootAbs) {
+          await fs.rmdir(childAbs).catch(() => undefined);
+        }
+        continue;
+      }
+      if (!ent.isFile() || ent.name === COURSE_AUDIT_FILENAME) continue;
+      if (activeLower.has(childRel.toLowerCase())) continue;
+
+      // 2a. Legacy generated metadata files (_Index.md, _Section Summary.md, _Course Summary.md,
+      //     legacy _-prefixed content notes) and stale renamed "<Old Folder> Index.md" files not in activeLower.
+      if (LEGACY_GENERATED_FILENAMES.has(ent.name) || ent.name.endsWith(' Index.md')) {
+        await fs.rm(childAbs, { force: true }).catch(() => undefined);
+        purged += 1;
+        logger.info('sync', 'purge.legacy', { path: childRel });
+        continue;
+      }
+
+      // 2b. Verified byte-identical collision copies like "Notes (2).pdf" when "Notes.pdf" exists with identical SHA-1.
+      const copyMatch = ent.name.match(COLLISION_COPY_RE);
+      if (copyMatch) {
+        const canonicalName = `${copyMatch[1]}${copyMatch[3] ?? ''}`;
+        const actualCanonical = fileMap.get(canonicalName.toLowerCase());
+        if (actualCanonical && actualCanonical !== ent.name) {
+          const canonicalAbs = path.join(dirAbs, actualCanonical);
+          try {
+            const [s1, s2] = await Promise.all([fs.stat(childAbs), fs.stat(canonicalAbs)]);
+            if (s1.size === s2.size) {
+              const [h1, h2] = await Promise.all([sha1File(childAbs), sha1File(canonicalAbs)]);
+              if (h1 === h2) {
+                await fs.rm(childAbs, { force: true });
+                purged += 1;
+                logger.info('sync', 'purge.duplicate', { duplicate: childRel, kept: joinRelativePath([relDir, actualCanonical]) });
+              }
+            }
+          } catch {
+            // Skip if file disappeared or couldn't be read.
+          }
+        }
+      }
+    }
+
+    try {
+      const after = await fs.readdir(dirAbs);
+      return after.length === 0;
+    } catch {
+      return false;
+    }
+  };
+
+  await walk(courseRootAbs, courseFolder);
+  return purged;
+}
+
+export function buildCourseReport(
+  scan: CourseScanResult,
+  manifest: ArchiveManifest,
+  options: {
+    naming?: NamingSettings;
+    cleanup?: Partial<CleanupSettings>;
+    linkFormat?: 'url' | 'html';
+    existingFormatSignature?: string;
+  } = {},
+): DryRunCourseReport {
+  const naming = resolveNamingSettings(options.naming);
+  const cleanup = resolveCleanupSettings(options.cleanup);
+  const linkFormat = options.linkFormat ?? 'url';
+  const currentSig = computeFormatSignature(naming, linkFormat, cleanup);
+  const prevSig = options.existingFormatSignature ?? manifest.formatSignature;
+  const formatChanged = Boolean(prevSig && prevSig !== currentSig);
+  const courseFolder = sanitizeSegment(scan.course.fullname, { fallback: `course-${scan.course.id}` });
+
   let newItems = 0;
   let modifiedItems = 0;
+  let migratedItems = 0;
   let unchangedItems = 0;
   let knownBytes = 0;
   const byModuleType: Record<string, number> = {};
@@ -170,8 +396,13 @@ export function buildCourseReport(scan: CourseScanResult, manifest: ArchiveManif
     const existing = manifest.entries[item.key];
     if (!existing) {
       newItems += 1;
-    } else if (item.contentHash && existing.contentHash && existing.contentHash !== item.contentHash) {
+      continue;
+    }
+    const { desiredRel, hasBrokenExtension } = computeDesiredRelativePath(item, courseFolder, existing, naming, cleanup);
+    if (hasBrokenExtension || (item.contentHash && existing.contentHash && existing.contentHash !== item.contentHash)) {
       modifiedItems += 1;
+    } else if (existing.relativePath !== desiredRel) {
+      migratedItems += 1;
     } else {
       unchangedItems += 1;
     }
@@ -184,7 +415,9 @@ export function buildCourseReport(scan: CourseScanResult, manifest: ArchiveManif
     totalItems: scan.items.length,
     newItems,
     modifiedItems,
+    migratedItems,
     unchangedItems,
+    formatChanged,
     sectionCount: scan.sections.filter((s) => !s.isSubsection).length,
     subsectionCount: scan.sections.filter((s) => s.isSubsection).length,
     knownBytes,
@@ -195,7 +428,8 @@ export function buildCourseReport(scan: CourseScanResult, manifest: ArchiveManif
 }
 
 /**
- * Sync (or dry-run) one or more scanned courses into outDir with incremental manifest tracking.
+ * Sync (or dry-run) one or more scanned courses into outDir with incremental manifest tracking,
+ * automatic format-change upgrades (in-place renames without re-downloading), and legacy/duplicate purging.
  */
 export async function syncCourses(
   client: MoodleClient,
@@ -205,19 +439,30 @@ export async function syncCourses(
   const startedAt = Date.now();
   const dryRun = Boolean(options.dryRun);
   const concurrency = Math.max(1, Math.min(24, options.concurrency ?? 5));
+  const maxFileSizeBytes =
+    typeof options.maxFileSizeMb === 'number' && Number.isFinite(options.maxFileSizeMb) && options.maxFileSizeMb > 0
+      ? Math.round(options.maxFileSizeMb * 1_048_576)
+      : 0;
   const useLongPaths = options.useLongPaths ?? process.platform === 'win32';
   const naming = resolveNamingSettings(options.naming);
+  const cleanup = resolveCleanupSettings(options.cleanup);
+  const linkFormat = options.linkFormat ?? 'url';
+  const currentFormatSig = computeFormatSignature(naming, linkFormat, cleanup);
   const selectedKeySet = options.selectedKeys ? new Set(options.selectedKeys) : null;
   const manifest = await loadManifest(options.outDir, client.baseUrl);
-  const courseReports = scans.map((scan) => buildCourseReport(scan, manifest));
 
   const workQueue: Array<{ item: ArchiveItem; courseFolder: string }> = [];
   const usedPaths = new Set<string>();
-  const courseAudits = new Map<number, { folder: string; file: CourseAuditFile }>();
+  const syncedCourseIds = new Set<number>();
+  const courseAudits = new Map<number, { folder: string; file: CourseAuditFile; prevSig?: string }>();
 
   for (const scan of scans) {
+    syncedCourseIds.add(scan.course.id);
     const courseFolder = sanitizeSegment(scan.course.fullname, { fallback: `course-${scan.course.id}` });
     const existingAudit = await loadCourseAudit(options.outDir, courseFolder);
+    const prevSig = existingAudit
+      ? existingAudit.formatSignature ?? computeFormatSignature(existingAudit.naming, existingAudit.linkFormat ?? 'url')
+      : manifest.formatSignature;
     // Hydrate root manifest from per-course _audit.json if a course folder was moved or synced standalone.
     if (existingAudit) {
       for (const entry of Object.values(existingAudit.items)) {
@@ -227,8 +472,11 @@ export async function syncCourses(
           courseId: scan.course.id,
           relativePath: joinRelativePath([courseFolder, entry.localPath]),
           savedPath: path.resolve(options.outDir, courseFolder, ...entry.localPath.split('/')),
+          originalFilename: entry.originalFilename,
           url: entry.sourceUrl,
           contentHash: entry.contentHash,
+          fileSha1: entry.fileSha1,
+          duplicateOf: entry.duplicateOf,
           sizeBytes: entry.sizeBytes,
           etag: entry.etag,
           lastModified: entry.lastModified,
@@ -238,6 +486,7 @@ export async function syncCourses(
     }
     courseAudits.set(scan.course.id, {
       folder: courseFolder,
+      prevSig,
       file: {
         version: 1,
         baseUrl: client.baseUrl,
@@ -247,6 +496,8 @@ export async function syncCourses(
         source: scan.source,
         updatedAt: new Date().toISOString(),
         naming,
+        linkFormat,
+        formatSignature: currentFormatSig,
         counts: { total: 0, downloaded: 0, skipped: 0, failed: 0 },
         items: existingAudit ? { ...existingAudit.items } : {},
       },
@@ -257,8 +508,22 @@ export async function syncCourses(
     }
   }
 
+  const courseReports = scans.map((scan) =>
+    buildCourseReport(scan, manifest, {
+      naming,
+      cleanup,
+      linkFormat,
+      existingFormatSignature: courseAudits.get(scan.course.id)?.prevSig,
+    }),
+  );
+
+  // Reserve paths of OTHER courses (and unselected items) in usedPaths, while freeing queued items
+  // so renamed/upgraded items can cleanly claim their new canonical filenames without "(2)" collisions.
+  const queuedKeys = new Set(workQueue.map((w) => w.item.key));
   for (const entry of Object.values(manifest.entries)) {
-    usedPaths.add(entry.relativePath.toLowerCase());
+    if (!queuedKeys.has(entry.key)) {
+      usedPaths.add(entry.relativePath.toLowerCase());
+    }
   }
 
   if (dryRun) {
@@ -273,9 +538,15 @@ export async function syncCourses(
       outDir: options.outDir,
       courses: courseReports,
       downloaded: 0,
+      updated: 0,
+      migrated: 0,
+      purged: 0,
+      deduplicated: 0,
+      skippedLarge: 0,
       skipped: 0,
       failed: 0,
       bytesWritten: 0,
+      duplicateGroups: [],
       errors: [],
       durationMs: Date.now() - startedAt,
     };
@@ -283,20 +554,38 @@ export async function syncCourses(
 
   let completed = 0;
   let downloaded = 0;
+  let newCount = 0;
+  let updatedCount = 0;
+  let migrated = 0;
   let skipped = 0;
+  let skippedLarge = 0;
   let failed = 0;
   let bytesWritten = 0;
   let consecutiveBlocks = 0;
   let blockAlertIssued = false;
   const errors: SyncSummary['errors'] = [];
+  const supersededPaths = new Set<string>();
+  const activeCoursePaths = new Map<number, Set<string>>();
+  for (const scan of scans) activeCoursePaths.set(scan.course.id, new Set());
 
-  options.onProgress?.({ phase: 'start', completed: 0, total: workQueue.length, bytesWritten: 0 });
+  const progressCounts = () => ({
+    newCount,
+    updatedCount,
+    migratedCount: migrated,
+    skippedCount: skipped,
+    failedCount: failed,
+  });
+
+  options.onProgress?.({ phase: 'start', completed: 0, total: workQueue.length, bytesWritten: 0, ...progressCounts() });
   client.logger.info('sync', 'sync.start', {
     outDir: options.outDir,
     courses: scans.length,
     queuedItems: workQueue.length,
     concurrency,
+    maxFileSizeMb: options.maxFileSizeMb ?? 0,
     force: Boolean(options.force),
+    formatSignature: currentFormatSig,
+    formatChangedCourses: courseReports.filter((r) => r.formatChanged).map((r) => r.courseId),
   });
 
   let cursor = 0;
@@ -314,49 +603,227 @@ export async function syncCourses(
           holder.file.items[item.key] = entry;
         }
       };
+      const markActivePath = (relPath: string) => {
+        activeCoursePaths.get(item.courseId)?.add(relPath);
+      };
 
       const existing = manifest.entries[item.key];
+      const { desiredRel, hasBrokenExtension } = computeDesiredRelativePath(item, courseFolder, existing, naming, cleanup);
       const unchanged =
         !options.force &&
+        !hasBrokenExtension &&
         existing &&
         (item.content !== undefined
           ? existing.contentHash === item.contentHash
           : Boolean(existing.savedPath));
 
       if (unchanged && existing) {
+        // Handle previously deduplicated entries without redundant HTTP requests.
+        if (existing.duplicateOf) {
+          const canonAbs = toFsPath(options.outDir, existing.duplicateOf, useLongPaths);
+          let canonExists = false;
+          try {
+            await fs.access(canonAbs);
+            canonExists = true;
+          } catch {
+            canonExists = false;
+          }
+          if (canonExists) {
+            if (cleanup.dedupeFiles) {
+              skipped += 1;
+              completed += 1;
+              const prefix = `${courseFolder}/`;
+              const localRel = existing.relativePath.startsWith(prefix)
+                ? existing.relativePath.slice(prefix.length)
+                : existing.relativePath;
+              recordAudit({
+                key: item.key,
+                moduleType: item.moduleType,
+                kind: item.kind,
+                title: item.title,
+                sourceUrl: item.url,
+                localPath: localRel,
+                originalFilename: existing.originalFilename,
+                status: 'skipped',
+                sizeBytes: existing.sizeBytes,
+                contentHash: existing.contentHash,
+                fileSha1: existing.fileSha1,
+                duplicateOf: existing.duplicateOf,
+                etag: existing.etag,
+                lastModified: existing.lastModified,
+                updatedAt: new Date().toISOString(),
+              });
+              options.onProgress?.({
+                phase: 'item-skip',
+                completed,
+                total: workQueue.length,
+                bytesWritten,
+                ...progressCounts(),
+                item,
+                savedPath: existing.duplicateOf,
+                skipReason: 'unchanged',
+              });
+              continue;
+            }
+            // User turned dedupeFiles OFF: restore the file locally from canonical copy (0 HTTP requests).
+            try {
+              const targetRel = ensureUniqueRelativePath(desiredRel, usedPaths);
+              const targetAbs = toFsPath(options.outDir, targetRel, useLongPaths);
+              await fs.mkdir(path.dirname(targetAbs), { recursive: true });
+              await fs.copyFile(canonAbs, targetAbs);
+              markActivePath(targetRel);
+              const { duplicateOf: _cleared, ...restEntry } = existing;
+              upsertManifestEntry(manifest, {
+                ...restEntry,
+                relativePath: targetRel,
+                savedPath: path.resolve(options.outDir, ...targetRel.split('/')),
+              });
+              const localRel = targetRel.startsWith(`${courseFolder}/`) ? targetRel.slice(courseFolder.length + 1) : targetRel;
+              recordAudit({
+                key: item.key,
+                moduleType: item.moduleType,
+                kind: item.kind,
+                title: item.title,
+                sourceUrl: item.url,
+                localPath: localRel,
+                originalFilename: existing.originalFilename,
+                status: 'skipped',
+                sizeBytes: existing.sizeBytes,
+                contentHash: existing.contentHash,
+                fileSha1: existing.fileSha1,
+                etag: existing.etag,
+                lastModified: existing.lastModified,
+                updatedAt: new Date().toISOString(),
+              });
+              client.logger.info('sync', 'item.restored-from-canonical', {
+                from: existing.duplicateOf,
+                to: targetRel,
+              });
+              migrated += 1;
+              completed += 1;
+              options.onProgress?.({
+                phase: 'item-migrate',
+                completed,
+                total: workQueue.length,
+                bytesWritten,
+                ...progressCounts(),
+                item,
+                savedPath: targetRel,
+                previousPath: existing.duplicateOf,
+                changeKind: 'format-upgraded',
+              });
+              continue;
+            } catch {
+              // Fall through to normal download if local copy failed.
+            }
+          }
+        }
+
+        const oldAbs = toFsPath(options.outDir, existing.relativePath, useLongPaths);
+        let oldExists = false;
         try {
-          await fs.access(toFsPath(options.outDir, existing.relativePath, useLongPaths));
-          skipped += 1;
-          completed += 1;
-          const prefix = `${courseFolder}/`;
-          const localRel = existing.relativePath.startsWith(prefix)
-            ? existing.relativePath.slice(prefix.length)
-            : existing.relativePath;
-          recordAudit({
-            key: item.key,
-            moduleType: item.moduleType,
-            kind: item.kind,
-            title: item.title,
-            sourceUrl: item.url,
-            localPath: localRel,
-            status: 'skipped',
-            sizeBytes: existing.sizeBytes,
-            contentHash: existing.contentHash,
-            etag: existing.etag,
-            lastModified: existing.lastModified,
-            updatedAt: new Date().toISOString(),
-          });
-          options.onProgress?.({
-            phase: 'item-skip',
-            completed,
-            total: workQueue.length,
-            bytesWritten,
-            item,
-            savedPath: existing.savedPath,
-          });
-          continue;
+          await fs.access(oldAbs);
+          oldExists = true;
         } catch {
-          // Local file missing — re-download it.
+          oldExists = false;
+        }
+
+        if (oldExists) {
+          const targetRel = ensureUniqueRelativePath(desiredRel, usedPaths);
+          const samePath = existing.relativePath === targetRel;
+
+          if (samePath) {
+            markActivePath(existing.relativePath);
+            skipped += 1;
+            completed += 1;
+            const prefix = `${courseFolder}/`;
+            const localRel = existing.relativePath.startsWith(prefix)
+              ? existing.relativePath.slice(prefix.length)
+              : existing.relativePath;
+            recordAudit({
+              key: item.key,
+              moduleType: item.moduleType,
+              kind: item.kind,
+              title: item.title,
+              sourceUrl: item.url,
+              localPath: localRel,
+              originalFilename: existing.originalFilename,
+              status: 'skipped',
+              sizeBytes: existing.sizeBytes,
+              contentHash: existing.contentHash,
+              etag: existing.etag,
+              lastModified: existing.lastModified,
+              updatedAt: new Date().toISOString(),
+            });
+            options.onProgress?.({
+              phase: 'item-skip',
+              completed,
+              total: workQueue.length,
+              bytesWritten,
+              ...progressCounts(),
+              item,
+              savedPath: existing.savedPath,
+              skipReason: 'unchanged',
+            });
+            continue;
+          }
+
+          // Format/naming changed: upgrade the existing file by renaming it locally (0 HTTP requests, 0 duplicates).
+          try {
+            const newAbs = toFsPath(options.outDir, targetRel, useLongPaths);
+            await moveFileSafe(oldAbs, newAbs);
+            markActivePath(targetRel);
+            const newSavedPath = path.resolve(options.outDir, ...targetRel.split('/'));
+            upsertManifestEntry(manifest, {
+              ...existing,
+              relativePath: targetRel,
+              savedPath: newSavedPath,
+            });
+            const localRel = targetRel.startsWith(`${courseFolder}/`) ? targetRel.slice(courseFolder.length + 1) : targetRel;
+            recordAudit({
+              key: item.key,
+              moduleType: item.moduleType,
+              kind: item.kind,
+              title: item.title,
+              sourceUrl: item.url,
+              localPath: localRel,
+              originalFilename: existing.originalFilename,
+              status: 'skipped',
+              sizeBytes: existing.sizeBytes,
+              contentHash: existing.contentHash,
+              etag: existing.etag,
+              lastModified: existing.lastModified,
+              updatedAt: new Date().toISOString(),
+            });
+            client.logger.info('sync', 'item.format-upgraded', {
+              kind: item.kind,
+              moduleType: item.moduleType,
+              mode: 'renamed',
+              from: existing.relativePath,
+              to: targetRel,
+            });
+            migrated += 1;
+            completed += 1;
+            options.onProgress?.({
+              phase: 'item-migrate',
+              completed,
+              total: workQueue.length,
+              bytesWritten,
+              ...progressCounts(),
+              item,
+              savedPath: targetRel,
+              previousPath: existing.relativePath,
+              changeKind: 'format-upgraded',
+            });
+            continue;
+          } catch (moveErr) {
+            client.logger.warn('sync', 'item.migrate-failed', {
+              from: existing.relativePath,
+              to: targetRel,
+              ...describeError(moveErr),
+            });
+            // Fall through to re-write/re-download cleanly.
+          }
         }
       }
 
@@ -365,19 +832,39 @@ export async function syncCourses(
         completed,
         total: workQueue.length,
         bytesWritten,
+        ...progressCounts(),
         item,
       });
 
       try {
         if (item.content !== undefined) {
-          const baseRel = joinRelativePath([courseFolder, item.relativePath]);
-          const relPath = existing?.relativePath
-            ? existing.relativePath
-            : ensureUniqueRelativePath(baseRel, usedPaths);
+          const relPath = ensureUniqueRelativePath(desiredRel, usedPaths);
           const absPath = toFsPath(options.outDir, relPath, useLongPaths);
           await fs.mkdir(path.dirname(absPath), { recursive: true });
           const buffer = Buffer.from(item.content, 'utf8');
           await fs.writeFile(absPath, buffer);
+          markActivePath(relPath);
+          const formatUpgraded = Boolean(existing && existing.relativePath !== relPath);
+          if (formatUpgraded) {
+            supersededPaths.add(existing!.relativePath);
+          }
+          const changeKind: 'new' | 'updated' | 'format-upgraded' = formatUpgraded
+            ? 'format-upgraded'
+            : existing
+              ? 'updated'
+              : 'new';
+          client.logger.info(
+            'sync',
+            changeKind === 'format-upgraded' ? 'item.format-upgraded' : changeKind === 'updated' ? 'item.updated' : 'item.saved',
+            {
+              kind: item.kind,
+              moduleType: item.moduleType,
+              title: item.title,
+              from: formatUpgraded ? existing!.relativePath : undefined,
+              to: relPath,
+              bytes: buffer.byteLength,
+            },
+          );
 
           upsertManifestEntry(manifest, {
             key: item.key,
@@ -403,6 +890,8 @@ export async function syncCourses(
             updatedAt: new Date().toISOString(),
           });
           downloaded += 1;
+          if (changeKind === 'updated') updatedCount += 1;
+          else if (changeKind === 'new') newCount += 1;
           bytesWritten += buffer.byteLength;
           completed += 1;
           options.onProgress?.({
@@ -410,8 +899,11 @@ export async function syncCourses(
             completed,
             total: workQueue.length,
             bytesWritten,
+            ...progressCounts(),
             item,
             savedPath: relPath,
+            previousPath: formatUpgraded ? existing!.relativePath : undefined,
+            changeKind,
           });
           continue;
         }
@@ -424,15 +916,39 @@ export async function syncCourses(
           client,
           item,
           courseFolder,
-          existing?.relativePath,
+          undefined,
           options.outDir,
           useLongPaths,
           naming,
+          cleanup,
           usedPaths,
           3,
+          maxFileSizeBytes,
           options.signal,
         );
         const relPath = streamed.relPath;
+        markActivePath(relPath);
+        const formatUpgraded = Boolean(existing && existing.relativePath !== relPath);
+        if (formatUpgraded) {
+          supersededPaths.add(existing!.relativePath);
+        }
+        const changeKind: 'new' | 'updated' | 'format-upgraded' = formatUpgraded
+          ? 'format-upgraded'
+          : existing
+            ? 'updated'
+            : 'new';
+        client.logger.info(
+          'sync',
+          changeKind === 'format-upgraded' ? 'item.format-upgraded' : changeKind === 'updated' ? 'item.updated' : 'item.saved',
+          {
+            kind: item.kind,
+            moduleType: item.moduleType,
+            title: item.title,
+            from: formatUpgraded ? existing!.relativePath : undefined,
+            to: relPath,
+            bytes: streamed.sizeBytes,
+          },
+        );
         const localRel = relPath.startsWith(`${courseFolder}/`) ? relPath.slice(courseFolder.length + 1) : relPath;
 
         upsertManifestEntry(manifest, {
@@ -440,6 +956,7 @@ export async function syncCourses(
           courseId: item.courseId,
           relativePath: relPath,
           savedPath: path.resolve(options.outDir, ...relPath.split('/')),
+          originalFilename: streamed.originalFilename ?? existing?.originalFilename,
           url: item.url,
           sizeBytes: streamed.sizeBytes,
           etag: streamed.etag ?? undefined,
@@ -453,6 +970,7 @@ export async function syncCourses(
           title: item.title,
           sourceUrl: item.url,
           localPath: localRel,
+          originalFilename: streamed.originalFilename ?? existing?.originalFilename,
           status: 'downloaded',
           sizeBytes: streamed.sizeBytes,
           etag: streamed.etag ?? undefined,
@@ -461,6 +979,8 @@ export async function syncCourses(
         });
 
         downloaded += 1;
+        if (changeKind === 'updated') updatedCount += 1;
+        else if (changeKind === 'new') newCount += 1;
         bytesWritten += streamed.sizeBytes;
         completed += 1;
         options.onProgress?.({
@@ -468,10 +988,36 @@ export async function syncCourses(
           completed,
           total: workQueue.length,
           bytesWritten,
+          ...progressCounts(),
           item,
           savedPath: relPath,
+          previousPath: formatUpgraded ? existing!.relativePath : undefined,
+          changeKind,
         });
       } catch (err) {
+        if (err instanceof FileSizeLimitError) {
+          skipped += 1;
+          skippedLarge += 1;
+          completed += 1;
+          client.logger.info('sync', 'item.skipped-size-limit', {
+            courseId: item.courseId,
+            title: item.title,
+            actualBytes: err.actualBytes,
+            limitBytes: err.limitBytes,
+            reason: err.message,
+          });
+          options.onProgress?.({
+            phase: 'item-skip',
+            completed,
+            total: workQueue.length,
+            bytesWritten,
+            ...progressCounts(),
+            item,
+            skipReason: 'exceeds-size-limit',
+            error: err.message,
+          });
+          continue;
+        }
         failed += 1;
         completed += 1;
         const message = (err as Error).message;
@@ -486,6 +1032,7 @@ export async function syncCourses(
               completed,
               total: workQueue.length,
               bytesWritten,
+              ...progressCounts(),
               item,
               error: 'WARNING: Repeated access blocks/rate-limiting detected — lower concurrency or wait before retrying.',
             });
@@ -519,6 +1066,7 @@ export async function syncCourses(
           completed,
           total: workQueue.length,
           bytesWritten,
+          ...progressCounts(),
           item,
           error: message,
         });
@@ -527,6 +1075,267 @@ export async function syncCourses(
   };
 
   await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, workQueue.length)) }, runWorker));
+
+  // Prune dead legacy summary entries, emptied forum-intro entries, and suppressed duplicate labels
+  // from manifest & course audits (only when full course was synced, i.e., not a subset via selectedKeys).
+  const emittedKeysByCourse = new Map<number, Set<string>>();
+  for (const scan of scans) {
+    emittedKeysByCourse.set(scan.course.id, new Set(scan.items.map((it) => it.key)));
+  }
+  for (const [key, entry] of Object.entries(manifest.entries)) {
+    if (!syncedCourseIds.has(entry.courseId)) continue;
+    const isDeadSummary = key.includes(':section-summary:') || key.endsWith(':course-summary');
+    const isDeadEmptyForum = !selectedKeySet && key.includes(':forum-intro:') && !emittedKeysByCourse.get(entry.courseId)?.has(key);
+    const isDeadSuppressedLabel =
+      !selectedKeySet && cleanup.dedupeSectionLabels && key.includes(':label:') && !emittedKeysByCourse.get(entry.courseId)?.has(key);
+    if (isDeadSummary || isDeadEmptyForum || isDeadSuppressedLabel) {
+      supersededPaths.add(entry.relativePath);
+      delete manifest.entries[key];
+    }
+  }
+  for (const [courseId, { folder, file }] of courseAudits.entries()) {
+    for (const [key, entry] of Object.entries(file.items)) {
+      const isDeadSummary = entry.moduleType === 'section_summary' || entry.moduleType === 'course_summary';
+      const isDeadEmptyForum = !selectedKeySet && key.includes(':forum-intro:') && !emittedKeysByCourse.get(courseId)?.has(key);
+      const isDeadSuppressedLabel =
+        !selectedKeySet && cleanup.dedupeSectionLabels && entry.moduleType === 'label' && !emittedKeysByCourse.get(courseId)?.has(key);
+      if (isDeadSummary || isDeadEmptyForum || isDeadSuppressedLabel) {
+        supersededPaths.add(joinRelativePath([folder, entry.localPath]));
+        delete file.items[key];
+      }
+    }
+  }
+
+  // Per-course duplicate analysis:
+  //  - markDuplicates (default ON): adds read-only "same file as <Section>" badges in indexes (0 deletions).
+  //  - dedupeFiles (opt-in OFF): collapses byte-identical non-code files within each course onto the canonical
+  //    copy (earliest Moodle section -> shallower folder -> earlier display order) and links later indexes to it.
+  const actualPaths = new Map<string, string>();
+  for (const entry of Object.values(manifest.entries)) {
+    actualPaths.set(entry.key, cleanup.dedupeFiles && entry.duplicateOf ? entry.duplicateOf : entry.relativePath);
+  }
+  const duplicateNotes = new Map<string, string>();
+  const duplicateGroups: DuplicateGroupReport[] = [];
+  let deduplicated = 0;
+
+  if (cleanup.markDuplicates || cleanup.dedupeFiles) {
+    for (const scan of scans) {
+      const courseFolder = sanitizeSegment(scan.course.fullname, { fallback: `course-${scan.course.id}` });
+      const activeSet = activeCoursePaths.get(scan.course.id);
+      const auditHolder = courseAudits.get(scan.course.id);
+
+      // Rank sections deterministically: earliest top-level section number first, then appearance order.
+      const sectionRank = new Map<string, number>();
+      const topNumberById = new Map<string, number>();
+      for (const sec of scan.sections) {
+        if (!sec.isSubsection) topNumberById.set(sec.id, sec.number);
+      }
+      const orderedSections = [...scan.sections].sort((a, b) => {
+        const aTop = a.isSubsection && a.parentId ? (topNumberById.get(a.parentId) ?? a.number) : a.number;
+        const bTop = b.isSubsection && b.parentId ? (topNumberById.get(b.parentId) ?? b.number) : b.number;
+        if (aTop !== bTop) return aTop - bTop;
+        if (a.isSubsection !== b.isSubsection) return a.isSubsection ? 1 : -1;
+        return a.number - b.number;
+      });
+      orderedSections.forEach((sec, i) => sectionRank.set(sec.pathParts.join('/'), i));
+
+      // Group physically present non-empty files in this course by byte size first.
+      interface FileCand {
+        item: ArchiveItem;
+        entry: ManifestEntry;
+        relPath: string;
+        absPath: string;
+        size: number;
+        rank: number;
+        depth: number;
+      }
+      const bySize = new Map<number, FileCand[]>();
+      const alreadyDeduped: Array<{ item: ArchiveItem; entry: ManifestEntry }> = [];
+
+      for (const item of scan.items) {
+        const entry = manifest.entries[item.key];
+        if (!entry) continue;
+        if (cleanup.dedupeFiles && entry.duplicateOf) {
+          alreadyDeduped.push({ item, entry });
+          continue;
+        }
+        const absPath = toFsPath(options.outDir, entry.relativePath, useLongPaths);
+        let statSize = 0;
+        try {
+          const st = await fs.stat(absPath);
+          if (!st.isFile() || st.size <= 0) continue;
+          statSize = st.size;
+        } catch {
+          continue;
+        }
+        const cand: FileCand = {
+          item,
+          entry,
+          relPath: entry.relativePath,
+          absPath,
+          size: statSize,
+          rank: sectionRank.get(item.sectionPath.join('/')) ?? Number.MAX_SAFE_INTEGER,
+          depth: entry.relativePath.split('/').length,
+        };
+        const bucket = bySize.get(statSize) ?? [];
+        bucket.push(cand);
+        bySize.set(statSize, bucket);
+      }
+
+      const labelForCanonical = (canonRel: string, dupSectionPath: string[]): string => {
+        const withoutCourse = canonRel.startsWith(`${courseFolder}/`) ? canonRel.slice(courseFolder.length + 1) : canonRel;
+        const canonSection = withoutCourse.includes('/') ? withoutCourse.slice(0, withoutCourse.indexOf('/')) : '';
+        const dupTop = dupSectionPath[0] ?? '';
+        if (canonSection && canonSection !== dupTop) return canonSection;
+        return path.posix.basename(canonRel);
+      };
+
+      // Hash only size-matching candidates (fast, 100% local; reuses cached fileSha1 when size matches).
+      for (const bucket of bySize.values()) {
+        if (bucket.length < 2) continue;
+        const byHash = new Map<string, FileCand[]>();
+        for (const cand of bucket) {
+          try {
+            const hash =
+              cand.entry.fileSha1 && cand.entry.sizeBytes === cand.size
+                ? cand.entry.fileSha1
+                : await sha1File(cand.absPath);
+            cand.entry.fileSha1 = hash;
+            const auditItem = auditHolder?.file.items[cand.item.key];
+            if (auditItem) auditItem.fileSha1 = hash;
+            const grp = byHash.get(hash) ?? [];
+            grp.push(cand);
+            byHash.set(hash, grp);
+          } catch {
+            // Skip unreadable file.
+          }
+        }
+
+        for (const [hash, group] of byHash.entries()) {
+          if (group.length < 2) continue;
+          // Deterministic canonical pick: earliest section -> shallower folder -> earlier display order -> path.
+          group.sort((a, b) => {
+            if (a.rank !== b.rank) return a.rank - b.rank;
+            if (a.depth !== b.depth) return a.depth - b.depth;
+            const ao = a.item.orderIndex ?? Number.MAX_SAFE_INTEGER;
+            const bo = b.item.orderIndex ?? Number.MAX_SAFE_INTEGER;
+            if (ao !== bo) return ao - bo;
+            return a.relPath.localeCompare(b.relPath);
+          });
+
+          const canonical = group[0]!;
+          const dupRelPaths: string[] = [];
+          let dedupedAny = false;
+          for (const dup of group.slice(1)) {
+            dupRelPaths.push(dup.relPath);
+            const ext = path.posix.extname(dup.relPath);
+            const canDedupeFile =
+              cleanup.dedupeFiles && dup.item.kind === 'file' && !isCodeOrDataExtension(ext);
+            const locLabel = labelForCanonical(canonical.relPath, dup.item.sectionPath);
+
+            if (canDedupeFile) {
+              dedupedAny = true;
+              await fs.rm(dup.absPath, { force: true }).catch(() => undefined);
+              activeSet?.delete(dup.relPath);
+              dup.entry.duplicateOf = canonical.relPath;
+              dup.entry.fileSha1 = hash;
+              const auditItem = auditHolder?.file.items[dup.item.key];
+              if (auditItem) {
+                auditItem.duplicateOf = canonical.relPath;
+                auditItem.fileSha1 = hash;
+              }
+              actualPaths.set(dup.item.key, canonical.relPath);
+              duplicateNotes.set(dup.item.key, `linked to ${locLabel}`);
+              deduplicated += 1;
+              client.logger.info('sync', 'item.deduplicated', {
+                duplicate: dup.relPath,
+                canonical: canonical.relPath,
+                sha1: hash.slice(0, 12),
+                sizeBytes: dup.size,
+              });
+            } else if (cleanup.markDuplicates) {
+              duplicateNotes.set(dup.item.key, `same file as ${locLabel}`);
+            }
+          }
+          duplicateGroups.push({
+            courseName: scan.course.fullname,
+            kept: canonical.relPath,
+            duplicates: dupRelPaths,
+            action: dedupedAny ? 'deduplicated' : 'marked',
+          });
+          client.logger.info('sync', 'sync.duplicate-kept', {
+            course: scan.course.fullname,
+            kept: canonical.relPath,
+            duplicates: dupRelPaths,
+            action: dedupedAny ? 'deduplicated' : 'marked',
+          });
+        }
+      }
+
+      // Preserve index link, badge, and kept-file summary for items already deduplicated on a previous sync.
+      const prevGroupsByCanon = new Map<string, string[]>();
+      for (const { item, entry } of alreadyDeduped) {
+        if (!entry.duplicateOf) continue;
+        actualPaths.set(item.key, entry.duplicateOf);
+        duplicateNotes.set(item.key, `linked to ${labelForCanonical(entry.duplicateOf, item.sectionPath)}`);
+        const list = prevGroupsByCanon.get(entry.duplicateOf) ?? [];
+        list.push(entry.relativePath);
+        prevGroupsByCanon.set(entry.duplicateOf, list);
+      }
+      for (const [canon, dups] of prevGroupsByCanon.entries()) {
+        const existingGrp = duplicateGroups.find((g) => g.kept === canon);
+        if (existingGrp) {
+          for (const d of dups) if (!existingGrp.duplicates.includes(d)) existingGrp.duplicates.push(d);
+        } else {
+          duplicateGroups.push({
+            courseName: scan.course.fullname,
+            kept: canon,
+            duplicates: dups,
+            action: 'deduplicated',
+          });
+          client.logger.info('sync', 'sync.duplicate-kept', {
+            course: scan.course.fullname,
+            kept: canon,
+            duplicates: dups,
+            action: 'deduplicated',
+          });
+        }
+      }
+    }
+  }
+
+  // Generate Obsidian-ready standard GFM <Folder> Index.md files at root, course, section & subsection levels.
+  const indexes = buildObsidianIndexes(scans, client.baseUrl, actualPaths, { cleanup, duplicateNotes });
+  await writeObsidianIndexes(options.outDir, indexes, useLongPaths);
+
+  // Add newly written index paths + untouched manifest paths for each synced course to activeCoursePaths before purging.
+  for (const idx of indexes) {
+    for (const [courseId, holder] of courseAudits.entries()) {
+      if (idx.relPath.startsWith(`${holder.folder}/`)) {
+        activeCoursePaths.get(courseId)?.add(idx.relPath);
+      }
+    }
+  }
+  for (const entry of Object.values(manifest.entries)) {
+    if (syncedCourseIds.has(entry.courseId) && !(cleanup.dedupeFiles && entry.duplicateOf)) {
+      activeCoursePaths.get(entry.courseId)?.add(entry.relativePath);
+    }
+  }
+
+  // Purge superseded old paths, legacy generated files, verified byte-identical duplicates, and empty folders.
+  let purged = 0;
+  for (const [courseId, holder] of courseAudits.entries()) {
+    purged += await purgeCourseStaleAndDuplicates(
+      options.outDir,
+      holder.folder,
+      activeCoursePaths.get(courseId) ?? new Set(),
+      supersededPaths,
+      useLongPaths,
+      client.logger,
+    );
+  }
+
+  manifest.formatSignature = currentFormatSig;
   await saveManifest(options.outDir, manifest);
   for (const { folder, file } of courseAudits.values()) {
     const entries = Object.values(file.items);
@@ -539,19 +1348,19 @@ export async function syncCourses(
     await saveCourseAudit(options.outDir, folder, file);
   }
 
-  // Generate Obsidian-ready standard GFM <Folder> Index.md files at root, course, section & subsection levels.
-  const actualPaths = new Map<string, string>();
-  for (const entry of Object.values(manifest.entries)) {
-    actualPaths.set(entry.key, entry.relativePath);
-  }
-  const indexes = buildObsidianIndexes(scans, client.baseUrl, actualPaths);
-  await writeObsidianIndexes(options.outDir, indexes, useLongPaths);
   client.logger.info('sync', 'sync.complete', {
     durationMs: Date.now() - startedAt,
     downloaded,
+    newCount,
+    updated: updatedCount,
+    migrated,
+    purged,
+    deduplicated,
+    skippedLarge,
     skipped,
     failed,
     bytesWritten,
+    duplicateGroups: duplicateGroups.length,
     indexesWritten: indexes.length,
     aborted: Boolean(options.signal?.aborted),
   });
@@ -561,6 +1370,7 @@ export async function syncCourses(
     completed,
     total: workQueue.length,
     bytesWritten,
+    ...progressCounts(),
   });
 
   return {
@@ -568,9 +1378,15 @@ export async function syncCourses(
     outDir: options.outDir,
     courses: courseReports,
     downloaded,
+    updated: updatedCount,
+    migrated,
+    purged,
+    deduplicated,
+    skippedLarge,
     skipped,
     failed,
     bytesWritten,
+    duplicateGroups,
     errors,
     durationMs: Date.now() - startedAt,
   };
@@ -584,11 +1400,14 @@ async function streamDownloadWithRetry(
   outDir: string,
   useLongPaths: boolean,
   naming: ReturnType<typeof resolveNamingSettings>,
+  cleanup: CleanupSettings,
   usedPaths: Set<string>,
   maxAttempts: number,
+  maxFileSizeBytes: number,
   signal?: AbortSignal,
 ): Promise<{
   relPath: string;
+  originalFilename?: string;
   sizeBytes: number;
   etag: string | null;
   lastModified: string | null;
@@ -703,8 +1522,10 @@ async function streamDownloadWithRetry(
       }
 
       let targetRel = joinRelativePath([courseFolder, item.relativePath]);
+      let detectedOriginalName: string | undefined;
       if (item.filenameFromResponse) {
         const originalName = decodeContentDispositionName(contentDisposition, finalUrl, contentType);
+        detectedOriginalName = originalName;
         const formattedName = formatLayeredFileName(
           {
             courseName: item.courseName,
@@ -717,9 +1538,21 @@ async function streamDownloadWithRetry(
             isMetaFile: item.isMetaFile,
           },
           naming,
+          cleanup,
         );
         const dirPart = targetRel.includes('/') ? targetRel.slice(0, targetRel.lastIndexOf('/')) : '';
         targetRel = joinRelativePath([dirPart, formattedName]);
+      }
+
+      if (maxFileSizeBytes > 0) {
+        const contentLenHeader = Number(response.headers.get('content-length') ?? '');
+        if (Number.isFinite(contentLenHeader) && contentLenHeader > maxFileSizeBytes) {
+          await response.body?.cancel().catch(() => undefined);
+          throw new FileSizeLimitError(contentLenHeader, maxFileSizeBytes);
+        }
+        if (preReadBody !== null && preReadBody.byteLength > maxFileSizeBytes) {
+          throw new FileSizeLimitError(preReadBody.byteLength, maxFileSizeBytes);
+        }
       }
 
       const relPath = existingRelPath ?? ensureUniqueRelativePath(targetRel, usedPaths);
@@ -732,13 +1565,33 @@ async function streamDownloadWithRetry(
       } else if (response.body) {
         const src = Readable.fromWeb(response.body as unknown as WebReadableStream);
         const dest = createWriteStream(partPath);
-        if (signal) {
+        if (maxFileSizeBytes > 0) {
+          let seenBytes = 0;
+          const limiter = new Transform({
+            transform(chunk: Buffer, _enc, cb) {
+              seenBytes += chunk.byteLength;
+              if (seenBytes > maxFileSizeBytes) {
+                cb(new FileSizeLimitError(seenBytes, maxFileSizeBytes));
+                return;
+              }
+              cb(null, chunk);
+            },
+          });
+          if (signal) {
+            await pipeline(src, limiter, dest, { signal });
+          } else {
+            await pipeline(src, limiter, dest);
+          }
+        } else if (signal) {
           await pipeline(src, dest, { signal });
         } else {
           await pipeline(src, dest);
         }
       } else {
         const buf = Buffer.from(await response.arrayBuffer());
+        if (maxFileSizeBytes > 0 && buf.byteLength > maxFileSizeBytes) {
+          throw new FileSizeLimitError(buf.byteLength, maxFileSizeBytes);
+        }
         await fs.writeFile(partPath, buf);
       }
 
@@ -748,6 +1601,7 @@ async function streamDownloadWithRetry(
 
       return {
         relPath,
+        originalFilename: detectedOriginalName,
         sizeBytes: stat.size,
         etag: response.headers.get('etag'),
         lastModified: response.headers.get('last-modified'),
@@ -758,6 +1612,7 @@ async function streamDownloadWithRetry(
       }
       lastError = err;
       if (signal?.aborted) break;
+      if (err instanceof FileSizeLimitError) break;
       // Do not blindly retry expired-session, hard-block/maintenance, or un-wrappable HTML wrapper errors.
       if (
         err instanceof Error &&

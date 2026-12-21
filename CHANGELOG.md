@@ -7,6 +7,112 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.0.15] — 2026-12-22
+### Added
+- **Offline cleanup for existing local files (`src/cleanup.ts`, CLI `cleanup`, GUI `POST /api/archive/cleanup`):** Apply configured cleanup rules (`cleanMarkdownBody`, `cleanHeadingUnderscores`, `cleanGluedPrefixes`, `dedupeFiles`) directly to already-archived courses on disk with **0 Moodle HTTP requests** — including bottom-up glued-prefix folder/file renames, automatic `* Index.md` link rewriting, manifest/`_audit.json` updates, and a `--dry-run` / **Preview Local Cleanup** mode.
+- **Dynamic cleanup information-loss warnings (`describeCleanupRisks`, GUI `#cleanup-risk-warning`, CLI `[Cleanup Warning]`):** Whenever any opt-in cleanup option is enabled, both the GUI and CLI display an explicit warning noting the risk of formatting changes / information loss and listing exactly what will get formatted.
+- **End-of-run kept-duplicate summary (`DuplicateGroupReport` in `SyncSummary`, CLI/GUI logs & JSONL run logs):** After scanning/syncing or running offline cleanup, explicitly logs every detected duplicate group showing **which canonical file was kept** and which duplicates matched it.
+- **Optional per-file download size cap (`--max-file-mb <n>`, GUI `Max MB`, default `0` = unlimited):** Enforced both via `Content-Length` pre-check (cancelling the response body immediately without wasting bandwidth) and via a streaming byte-limit guard for chunked transfers; oversized files are cleanly skipped (`skippedLarge`) instead of failing.
+- **Live `new` & `updated` counts in GUI sync progress & completion banner (`src/downloader.ts`, `src/server.ts`, `src/gui/index.html`):** Sync progress events now track `newCount`, `updatedCount`, `migratedCount`, `skippedCount`, and `failedCount` separately so the small progress text matches the console logs 1-to-1.
+- **Prominent Obsidian Vault recommendation** across the GUI navigation bar, Quick Guide, CLI post-run tips, and `README.md`.
+- Added 3 offline tests → **40/40**.
+
+### Improved
+- **GUI navigation & ergonomics (`src/gui/index.html`):** Added a quick step-navigation bar (`1. Site & Auth` · `2. Courses` · `3. Naming & Cleanup` · `4. Sync & ZIP` · `Quick Guide`) with smooth scroll offsets and inline **Preview Local Cleanup** / **Clean Existing Files (Offline)** controls.
+- **Request & I/O optimizations (`src/server.ts`, `src/downloader.ts`):**
+  - GUI `/api/sync` now validates a `lastScansSignature` hash of `naming + filters + cleanup + linkFormat + includeHtmlSnapshots`: reuses the dry-run scan with **0 extra scan requests** when settings match, and automatically re-scans if settings changed after dry-run.
+  - Per-course duplicate analysis reuses cached `fileSha1` from manifest entries when `sizeBytes` matches, avoiding redundant full-file hashing on large repeat syncs.
+
+## [1.0.14] — 2026-12-21
+### Added
+- **Configurable Content & Duplicate Cleanup settings (`CleanupSettings`, persisted in `.moodle-archiver-settings.json`, CLI + GUI):**
+  - **`markDuplicates` (`--mark-duplicates` / `--no-mark-duplicates`, default ON):** Read-only per-course SHA-1 duplicate detection that adds `*(same file as <Section>)*` notes in `<Section> Index.md` without deleting any files or making extra HTTP requests.
+  - **`cleanMarkdownBody` (`--clean-markdown`, default OFF):** Cleans `\u00A0` (NBSP), blank-line trailing spaces, loose Turndown `-   ` bullets, and escaped `**1\. ` dots while preserving fenced code blocks, inline code spans, and intentional 2-space hard line breaks.
+  - **`cleanHeadingUnderscores` (`--clean-headings`, default OFF):** Replaces underscores with spaces in generated `# Headings` while preserving code/data filenames (`.csv`, `.ipynb`, etc.), URLs, paths, and inline backticks.
+  - **`cleanGluedPrefixes` (`--clean-prefixes`, default OFF):** Fixes glued academic prefixes like `Week 01What` → `Week 01 What` (strictly scoped to `Week|Module|Unit|Section|Lecture|Lab|Part|Chapter|Topic`; never splits camelCase such as `iPhone`, `macOS`, or `useState`).
+  - **`dedupeFiles` (`--dedupe`, default OFF):** Within each course only, keeps the canonical copy of byte-identical non-code files (deterministic tie-breaker: earliest Moodle section → shallower folder → earlier display order) and links later section indexes to it. Protects `CODE_DATA_EXTENSIONS` (`.ipynb`, `.py`, `.csv`, `.json`, `.zip`, etc.) so notebooks never break, skips re-downloading on repeat syncs, and restores files locally from the canonical copy (0 HTTP requests) if disabled later.
+  - **`dedupeSectionLabels` (`--dedupe-labels`, default OFF):** Within the same section, suppresses copy-pasted Label notes that duplicate a Forum post (≥90% word containment, ≥80% bigram containment, ≥120 chars, and zero unique extra URLs or embedded files), noting the match in `<Section> Index.md`.
+- Added 4 offline tests covering all 6 settings and safety guardrails → **37/37**.
+
+## [1.0.13] — 2026-12-21
+### Fixed
+- **Obsidian-hostile `#` / `^` characters in filenames (`src/paths.ts`, `src/obsidian.ts`):** `sanitizeSegment()` now replaces `#` and `^` with spaces (e.g., `02 Lecture Slide#1.pdf` → `02 Lecture Slide 1.pdf`) so filenames can never be parsed as Markdown/Obsidian heading anchors (`#1.pdf`) or block references (`^`). Also percent-encodes `#` in `encodeMarkdownPath()` as defense-in-depth. Existing `#` filenames upgrade/rename locally in-place on the next sync.
+
+## [1.0.12] — 2026-12-21
+### Fixed
+- **Obsidian Graph View orphaned links (`&` and `,` in filenames):** `encodeMarkdownPath()` in `src/obsidian.ts` now uses `encodeURI` (+ `%28`/`%29` for parentheses) instead of `encodeURIComponent`. Obsidian's link resolver runs JS `decodeURI()`, which did not decode `%26` (`&`) or `%2C` (`,`), causing files like `07 Academic Research & Journals.md` and `01 I4Creativity - ... (deadline 9 January 2027, 23-59).md` to appear unlinked in Graph View.
+- **Duplicate forum headings & authors (`src/scanner.ts`):** `expandForum()` now strips redundant nested header chrome and suppresses duplicate H2/H3 headings and repeated `*By Author*` lines when the post body repeats the discussion subject/author.
+- **Removed unformatted `<details>` block from `<Course> Index.md`:** Replaced raw HTML `<details>` with a clean pure-Markdown **Sections** table (including `↳` subsection rows), making both Live Preview and Obsidian Graph View clean and hierarchical.
+- **Raw URL titles on `mod_url` activities:** Applied `readableLinkLabel()` in `expandLink()` when a Moodle URL activity's title is a raw `http(s)://...` URL.
+
+### Added
+- **Moodle source links on ALL exported Markdown files (`src/html.ts`, `src/scanner.ts`):** Added `withMoodleSourceLink()` so every `Assessment Instructions.md`, `Graded Feedback.md`, `Description.md`, `Lesson.md`, `Workshop.md`, Page `.md`, Book chapter `.md`, Forum discussion `.md`, and Label `Notes/*.md` includes a clickable `[Open <Type> on Moodle](url)` reference under its heading.
+- Added offline test #33 → **33/33**.
+
+## [1.0.11] — 2026-12-21
+### Added
+- **Explicit document/note format-upgrade logging (`src/downloader.ts`, `src/server.ts`, `src/cli.ts`):** Both the rotating run logs and CLI/GUI console now explicitly note `item.format-upgraded` (`from -> to`), `item.updated` (content changed), and `item.saved` (new item) for inline Markdown docs, notes, links, and binary files.
+- **ZIP naming schema & share-safe personal-data opt-out (`src/zip.ts`, `src/server.ts`, `src/cli.ts`, `src/gui/index.html`):**
+  - Configurable ZIP naming template (`--zip-name` / GUI `ZIP Export` bar, default `Moodle-Archive-{date}`, auto-saved in `.moodle-archiver-settings.json`, tokens `{name}`, `{course}`, `{date}`, `{datetime}`). Plain labels automatically append `-{date}`.
+  - `--exclude-personal` / GUI **Exclude personal progress (keep deadlines)** strips `Graded Feedback.md`, `Feedback/` attachments, quiz attempts, grades, submission status/dates, and relative `Time remaining` lines in-memory when streaming the ZIP — keeping all course materials and assignment deadlines intact while leaving local disk files untouched.
+- **Direct Moodle links on every index (`src/scanner.ts`, `src/obsidian.ts`):** Captures `sectionurl` from Moodle AJAX state (with `#section-N` fallback) and links every root, course, section, and subsection index directly to its live Moodle page for easy side-by-side comparison.
+- Added 2 offline tests → **32/32**.
+
+### Changed
+- **Cleaner, scannable Markdown indexes & deadline tables (`src/obsidian.ts`):**
+  - Compact 5-column deadline tables (`Assessment | Due | Status | Grade | Files`) with shortened dates (`10 Nov 2026, 2:59 PM`) grouped by course in the root index.
+  - Course indexes now present a clean **Sections** table (`# | Section | Items | Moodle`) + collapsible `<details>` full file tree instead of a giant flat bullet wall.
+  - Section & subsection indexes include breadcrumb navigation and group contents by human category (`Assessments`, `Files & Slides`, `Pages, Books & Notes`, `Forums & Discussions`, `External Links`, `Not Downloaded`).
+- **Dual-audience `README.md`:** Rewrote setup and instructions with a friendly zero-coding **Quick Start for Students** (GUI walkthrough, Obsidian setup, SSO/Cookies.txt FAQ, share-safe ZIP guide) alongside the full **Power Users & CLI Reference**.
+
+## [1.0.10] — 2026-12-21
+### Added
+- **Clean ZIP export (`src/zip.ts`):** Zero-dependency streaming ZIP packager available via CLI (`moodle-archiver zip` or `sync --zip` / `--zip-out`) and GUI (**Export ZIP** button / `POST /api/archive/zip`). Automatically excludes `_audit.json`, `.moodle-archiver-*.json`, `.obsidian/`, `.part`/`.tmp`, and root-level archive `.zip` files while keeping course dataset zips intact.
+- **Empty descriptor callout notes (`src/obsidian.ts`):** Courses, sections, and subsections without a Moodle description now show a clean Obsidian/GFM `> [!NOTE]` block above `---` instead of a blank gap.
+- **OLED Pure Black GUI theme (`src/gui/index.html`):** Replaced the navy-blue background and gradients with pure `#000000` OLED black and neutral dark charcoal surfaces.
+- Added 2 offline tests → **30/30**.
+
+### Changed
+- **No leading underscores on exported content files:** Renamed `_Assessment Instructions.md` → `Assessment Instructions.md`, `_Graded Feedback.md` → `Graded Feedback.md`, `_Description.md` → `Description.md`, `_Lesson.md` → `Lesson.md`, and `_Workshop.md` → `Workshop.md`. Existing `_`-prefixed files upgrade cleanly and are purged on next sync.
+- **Empty boilerplate forums (e.g. duplicate empty Announcements):** Forums with 0 discussions and only Moodle's default `"General news and announcements"` text are noted cleanly in `<Folder> Index.md` instead of creating empty duplicate folders.
+- **Calm, concise notice copy:** Toned down the over-the-top liability wall of text in `README.md`, `src/cli.ts`, and `src/gui/index.html` while keeping the fail-closed confirmation gates intact.
+
+### Fixed
+- **Orphaned renamed `* Index.md` files & ghost folders:** `purgeCourseStaleAndDuplicates()` now removes stale `<Old Folder> Index.md` files not in the active index set so renamed section folders collapse cleanly with zero orphaned files.
+- **Colon-without-space cleaning:** Fixed `cleanHumanErrorNoise()` so titles like `Week:5 Deep Learning` and `Week 7:Computer Vision` clean to `Week - 5 Deep Learning` / `Week 7 - Computer Vision` instead of falling back to `_`.
+
+## [1.0.9] — 2026-12-21
+### Added
+- **Enhanced filename, folder, label & URL cleaning (`src/naming.ts`, `src/scanner.ts`):**
+  - `cleanHumanErrorNoise()` now also formats `Title: Subtitle` → `Title - Subtitle`, `23:59` → `23-59`, mid-title `?` and `·`/`•`/`–`/`—` → ` - `, strips `!!` / unbalanced trailing `(` or `[`, and converts underscores to spaces on **folders and human documents** while **preserving snake_case** on code & dataset extensions (`.ipynb`, `.py`, `.csv`, `.json`, `.zip`, `.js`, `.ts`, etc.) so scripts and notebook imports never break.
+  - Applied `cleanHumanNoise` to folder/section names (`formatFolderSegment`) as well as files.
+  - Added `buildCleanLabelTitle()` / `trimAtWordBoundary()` so label `Notes/*.md` files prefer headings/bold phrases and trim cleanly on word boundaries without chopping words or parentheses.
+  - Added `readableLinkLabel()` so raw-URL links export as `mongodb.com - try download compass.url` instead of `https___www.mongodb.com_try_download_compass.url`.
+- **Auto-saved customization preferences (`src/manifest.ts`, `src/server.ts`, `src/cli.ts`, `src/gui/index.html`):**
+  - Automatically saves non-secret customization settings (`naming`, `filters`, `linkFormat`, `includeHtmlSnapshots`, `concurrency`, `skipKnownModules`) to `<outDir>/.moodle-archiver-settings.json` (git-ignored) and restores them across GUI & CLI runs (CLI flags still override saved defaults).
+- **Format-change comparison, in-place local upgrades & duplicate purging (`src/downloader.ts`):**
+  - Computes a deterministic `formatSignature` (naming + `linkFormat`) and compares against the prior archive before syncing (`dry-run` reports `formatChanged` and `migratedItems`).
+  - When customization settings change, existing files on disk are **upgraded/renamed locally in-place** (0 HTTP re-downloads; Windows case-only renames handled safely; `originalFilename` persisted in manifest & `_audit.json`), and format-switched generated files (e.g. `.url` ↔ `.html`) cleanly replace their previous paths.
+  - Automatically purges superseded old paths, legacy generated files (`_Index.md`, `_Section Summary.md`, `_Course Summary.md`), dead summary manifest keys, verified **byte-identical** collision copies (`file (2).ext` matching `file.ext` by size + SHA-1), and empty leftover directories inside synced courses — while never touching distinct files or unrelated user files.
+- Added 3 offline tests → **28/28** (and isolated GUI tests to temp `outDir` folders).
+
+## [1.0.8] — 2026-12-21
+### Added
+- **Request-reduction optimizations:**
+  - Eliminated duplicate `GET /my/` (277 KB) on password login by returning `userHint` directly from `MoodleClient.loginWithPassword()`.
+  - **Inline `mod_folder` extraction:** parses `.foldertree` links directly from `/course/view.php` when Moodle displays folder contents inline (0 extra HTTP requests per inline folder).
+  - **Opt-in `--skip-known` / GUI `Skip known` toggle:** skips re-expanding already-archived static modules (`folder`, `page`, `url`, `book`, `lesson`, `workshop`) verified on disk via `_audit.json`, rehydrating their items for complete `<Folder> Index.md` files while still checking `assign`, `forum`, `quiz`, and any newly added items (~50–75% fewer requests on repeat syncs).
+- Added 3 offline tests → **25/25**.
+
+### Fixed
+- **Dotted/dated filename extension bug:** `splitStemAndExt()` and `decodeContentDispositionName()` now require file extensions to contain at least one ASCII letter (fixing files like `... - 10.10.2026` losing `.pdf`), and `formatLayeredFileName()` preserves dotted Moodle titles (e.g., `Intro to Node.js` + `.pptx`).
+- **Parentheses in Markdown index links:** `encodeMarkdownPath()` now encodes `(` / `)` as `%28` / `%29` so folder/file names containing `(copy)`, `(PWA)`, `(Task 1)`, or truncated `(dead` never break CommonMark / Obsidian links.
+- **`/api/sync` scan-phase concurrency guard:** reserves `state.syncing` and `AbortController` *before* scanning courses (so near-simultaneous sync clicks get `409` cleanly and Cancel works during scanning), and avoids reusing an unexpanded `--fast` dry-run scan for a full sync.
+- **No standalone `_Course Summary.md`:** matches `_Section Summary.md` (already merged into `<Course> Index.md` above `---`), with automatic cleanup of stale `_Course Summary.md` files on sync.
+- **Graceful GUI shutdown (`SIGINT`/`SIGTERM`)** in `src/cli.ts` closes the server and run logger cleanly.
+- **Logger `cookieNames` preservation:** logs safe cookie names on `login.ok` without redacting the names array (cookie values/headers remain strictly redacted).
+- Synced offline test counts across `README.md`, `docs/ARCHITECTURE.md`, `AGENTS.md`, and `SKILL.md`.
+
 ## [1.0.7] — 2026-12-21
 ### Changed
 - **No standalone `_Section Summary.md`:** Section and subsection summaries are now solely merged at the top of their `<Section> Index.md` / `<Subsection> Index.md` above the `---` ruler. Embedded files and external links inside summaries are still extracted.
