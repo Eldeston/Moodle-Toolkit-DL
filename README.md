@@ -7,7 +7,7 @@ Back up your Moodle courses into clean, organized folders — ready to browse in
 
 Works on **Moodle 4.x / 4.5+** sites **even when your university has disabled Mobile Web Services**, using either a friendly local Web Dashboard (no coding required) or a full command-line interface.
 
-> [!NOTE]
+> [!WARN]
 > **Usage Note:** This is a personal backup utility for archiving Moodle courses you already have access to. Live commands (`probe`, `courses`, `dry-run`, `sync`) send normal HTTP requests to your Moodle server, so keep concurrency modest (`3–5`), use **Skip known** (`--skip-known`) on repeat syncs, keep private files (`.env`, `Cookies.txt`, `courses/`, `logs/`) out of Git/cloud shares, and follow your institution's guidelines. Live CLI commands ask for confirmation (`yes` / `--yes`), and the local GUI confirms once per browser session before connecting. Provided as-is under the [MIT License](LICENSE), unaffiliated with Moodle HQ.
 
 ---
