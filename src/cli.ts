@@ -6,6 +6,15 @@ import { MoodleClient } from './client.js';
 import { CookieJar } from './cookies.js';
 import { syncCourses } from './downloader.js';
 import { loadEnvFile, readEnvConfig } from './env.js';
+import {
+  DEFAULT_LOG_FILES,
+  DEFAULT_LOG_LEVEL,
+  clampLogFiles,
+  createRunLogger,
+  parseLogLevel,
+  type RunLogLevel,
+  type RunLogger,
+} from './logger.js';
 import { DEFAULT_REQUEST_WINDOW_DAYS, addRequestHistoryDelta } from './manifest.js';
 import { DEFAULT_CONTENT_FILTERS, DEFAULT_NAMING_SETTINGS } from './naming.js';
 import { formatBytes } from './paths.js';
@@ -34,6 +43,9 @@ interface ParsedArgs {
   filters: ContentFilters;
   match?: string;
   exclude?: string;
+  logDir: string;
+  logFiles: number;
+  logLevel: RunLogLevel;
 }
 
 function printHelp(): void {
@@ -80,6 +92,10 @@ Options:
   --force                 Re-download items even if already recorded in manifest
   --yes                   Acknowledge the live-site request notice (non-interactive runs)
   --port <port>           Local port for GUI server (default: 4310)
+  --log-dir <dir>         Directory for rotating run logs (default: ./logs)
+  --log-files <n>         Number of run log files to keep (min: 1, default: 4)
+  --log-level <level>     Log level: debug | info | warn | error (default: info)
+  --debug                 Shortcut for --log-level debug (also saves redacted HTML/JSON snapshots)
   -h, --help              Show this help message
 `);
 }
@@ -104,6 +120,9 @@ function parseArgs(argv: string[]): ParsedArgs {
     port: envCfg.port ?? 4310,
     naming: { ...DEFAULT_NAMING_SETTINGS },
     filters: { ...DEFAULT_CONTENT_FILTERS },
+    logDir: path.resolve(envCfg.logDir ?? path.join(process.cwd(), 'logs')),
+    logFiles: envCfg.logFiles ?? DEFAULT_LOG_FILES,
+    logLevel: envCfg.logLevel ?? DEFAULT_LOG_LEVEL,
   };
 
   const explicitCourses: number[] = [];
@@ -229,6 +248,21 @@ function parseArgs(argv: string[]): ParsedArgs {
       case '--port':
         args.port = Number(next()) || 4310;
         break;
+      case '--log-dir':
+        args.logDir = path.resolve(next());
+        break;
+      case '--log-files':
+        args.logFiles = clampLogFiles(next());
+        break;
+      case '--log-level': {
+        const parsed = parseLogLevel(next());
+        if (!parsed) throw new Error('Invalid --log-level (use debug, info, warn, or error).');
+        args.logLevel = parsed;
+        break;
+      }
+      case '--debug':
+        args.logLevel = 'debug';
+        break;
       default:
         throw new Error(`Unknown option: ${token}`);
     }
@@ -276,11 +310,11 @@ async function promptHidden(promptText: string): Promise<string> {
   });
 }
 
-async function createAuthenticatedClient(args: ParsedArgs): Promise<MoodleClient> {
+async function createAuthenticatedClient(args: ParsedArgs, logger: RunLogger): Promise<MoodleClient> {
   const envCfg = readEnvConfig();
   if (args.cookiesPath) {
     const jar = await CookieJar.fromNetscapeFile(args.cookiesPath);
-    const client = new MoodleClient({ baseUrl: args.url, cookieJar: jar });
+    const client = new MoodleClient({ baseUrl: args.url, cookieJar: jar, logger });
     const session = await client.checkSession();
     if (!session.authenticated) {
       throw new Error('Loaded Cookies.txt, but Moodle redirected to login (session expired or invalid).');
@@ -290,7 +324,7 @@ async function createAuthenticatedClient(args: ParsedArgs): Promise<MoodleClient
 
   if (args.cookieHeader) {
     const jar = CookieJar.fromHeaderString(args.cookieHeader, args.url);
-    const client = new MoodleClient({ baseUrl: args.url, cookieJar: jar });
+    const client = new MoodleClient({ baseUrl: args.url, cookieJar: jar, logger });
     const session = await client.checkSession();
     if (!session.authenticated) {
       throw new Error('Cookie header rejected (session expired or invalid).');
@@ -299,7 +333,7 @@ async function createAuthenticatedClient(args: ParsedArgs): Promise<MoodleClient
   }
 
   if (!args.login && envCfg.username && envCfg.password) {
-    const client = new MoodleClient({ baseUrl: args.url });
+    const client = new MoodleClient({ baseUrl: args.url, logger });
     const res = await client.loginWithPassword(envCfg.username, envCfg.password);
     if (!res.ok) {
       throw new Error(`.env login failed: ${res.message}`);
@@ -308,7 +342,7 @@ async function createAuthenticatedClient(args: ParsedArgs): Promise<MoodleClient
   }
 
   if (args.login) {
-    const client = new MoodleClient({ baseUrl: args.url });
+    const client = new MoodleClient({ baseUrl: args.url, logger });
     let username = args.username;
     if (!username) {
       const rl = readline.createInterface({ input, output });
@@ -395,33 +429,44 @@ async function main(): Promise<void> {
   if (args.command === 'probe') {
     if (!args.url.trim()) throw new Error('Moodle URL required: pass --url https://moodle.example.edu or set MOODLE_URL in .env.');
     await requireLiveSiteConfirmation(args.url, 'probe', args.acceptLiveNotice);
-    const client = new MoodleClient({ baseUrl: args.url });
-    const info = await client.probe();
-    console.log(`Site:            ${info.siteName} (${info.baseUrl})`);
-    console.log(`Reachable:       ${info.reachable ? 'yes' : 'no'}`);
-    console.log(`Moodle version:  ${info.moodleVersion ?? 'unknown'}`);
-    console.log(`Login type:      ${info.loginType ?? 'unknown'}`);
-    console.log(`Web services:    ${info.enableWebServices ? 'enabled' : 'disabled'}`);
-    console.log(`Mobile API:      ${info.enableMobileWebService ? 'enabled' : 'disabled'}`);
-    console.log(`Recommended:     ${info.recommendedMode}`);
-    for (const note of info.notes) {
-      console.log(`  - ${note}`);
+    const logger = createRunLogger({ dir: args.logDir, maxFiles: args.logFiles, level: args.logLevel, label: 'probe' });
+    try {
+      const client = new MoodleClient({ baseUrl: args.url, logger });
+      const info = await client.probe();
+      console.log(`Site:            ${info.siteName} (${info.baseUrl})`);
+      console.log(`Reachable:       ${info.reachable ? 'yes' : 'no'}`);
+      console.log(`Moodle version:  ${info.moodleVersion ?? 'unknown'}`);
+      console.log(`Login type:      ${info.loginType ?? 'unknown'}`);
+      console.log(`Web services:    ${info.enableWebServices ? 'enabled' : 'disabled'}`);
+      console.log(`Mobile API:      ${info.enableMobileWebService ? 'enabled' : 'disabled'}`);
+      console.log(`Recommended:     ${info.recommendedMode}`);
+      for (const note of info.notes) {
+        console.log(`  - ${note}`);
+      }
+      const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
+      console.log(
+        `Requests sent:   ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total} | Moodle ${info.moodleVersion ?? 'unknown'} | Mobile API: ${info.enableMobileWebService ? 'enabled' : 'disabled'}`,
+      );
+      if (logger.filePath) console.log(`Log file:        ${logger.filePath}`);
+      return;
+    } finally {
+      logger.close();
     }
-    const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
-    console.log(
-      `Requests sent:   ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total} | Moodle ${info.moodleVersion ?? 'unknown'} | Mobile API: ${info.enableMobileWebService ? 'enabled' : 'disabled'}`,
-    );
-    return;
   }
 
   if (args.command === 'gui') {
+    const logger = createRunLogger({ dir: args.logDir, maxFiles: args.logFiles, level: args.logLevel, label: 'gui' });
     const { url } = await startGuiServer({
       port: args.port,
       defaultUrl: args.url,
       outDir: args.outDir,
+      logger,
+      logFiles: args.logFiles,
+      logLevel: args.logLevel,
     });
     console.log(`Moodle Archiver GUI running at ${url}`);
     console.log(`Output folder: ${args.outDir}`);
+    if (logger.filePath) console.log(`Log file: ${logger.filePath} (keeping up to ${args.logFiles}, level: ${args.logLevel})`);
     console.log('No requests are sent to Moodle until you confirm the agreement modal inside the browser GUI.');
     console.log('Press Ctrl+C to stop.');
     return;
@@ -430,102 +475,114 @@ async function main(): Promise<void> {
   if (args.command === 'courses') {
     if (!args.url.trim()) throw new Error('Moodle URL required: pass --url https://moodle.example.edu or set MOODLE_URL in .env.');
     await requireLiveSiteConfirmation(args.url, 'courses', args.acceptLiveNotice);
-    const client = await createAuthenticatedClient(args);
-    const courses = await client.listCourses();
-    if (courses.length === 0) {
-      console.log('No enrolled courses found.');
+    const logger = createRunLogger({ dir: args.logDir, maxFiles: args.logFiles, level: args.logLevel, label: 'courses' });
+    try {
+      const client = await createAuthenticatedClient(args, logger);
+      const courses = await client.listCourses();
+      if (courses.length === 0) {
+        console.log('No enrolled courses found.');
+        return;
+      }
+      for (const c of courses) {
+        console.log(`[${c.id}] ${c.fullname}${c.category ? ` (${c.category})` : ''}`);
+      }
+      const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
+      console.log(
+        `Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
+      );
+      if (logger.filePath) console.log(`Log file: ${logger.filePath}`);
       return;
+    } finally {
+      logger.close();
     }
-    for (const c of courses) {
-      console.log(`[${c.id}] ${c.fullname}${c.category ? ` (${c.category})` : ''}`);
-    }
-    const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
-    console.log(
-      `Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
-    );
-    return;
   }
 
   if (args.command === 'dry-run' || args.command === 'sync') {
     if (!args.url.trim()) throw new Error('Moodle URL required: pass --url https://moodle.example.edu or set MOODLE_URL in .env.');
     const isDryRun = args.command === 'dry-run';
     await requireLiveSiteConfirmation(args.url, args.command, args.acceptLiveNotice);
-    const client = await createAuthenticatedClient(args);
-    const selected = await resolveSelectedCourses(client, args.courseIds);
-    if (selected.length === 0) {
-      console.log('No courses selected or found.');
-      return;
-    }
+    const logger = createRunLogger({ dir: args.logDir, maxFiles: args.logFiles, level: args.logLevel, label: args.command });
+    try {
+      const client = await createAuthenticatedClient(args, logger);
+      const selected = await resolveSelectedCourses(client, args.courseIds);
+      if (selected.length === 0) {
+        console.log('No courses selected or found.');
+        return;
+      }
 
-    const scans: CourseScanResult[] = [];
-    for (const course of selected) {
-      console.log(`Scanning [${course.id}] ${course.fullname}...`);
-      const scan = await scanCourse(client, course, {
-        expandActivities: !args.fast,
+      const scans: CourseScanResult[] = [];
+      for (const course of selected) {
+        console.log(`Scanning [${course.id}] ${course.fullname}...`);
+        const scan = await scanCourse(client, course, {
+          expandActivities: !args.fast,
+          linkFormat: args.linkFormat,
+          includeHtmlSnapshots: args.includeHtmlSnapshots,
+          naming: args.naming,
+          filters: args.filters,
+        });
+        scans.push(scan);
+      }
+
+      let selectedKeys: string[] | undefined;
+      if (args.match || args.exclude) {
+        selectedKeys = scans
+          .flatMap((s) => s.items)
+          .filter((it) => {
+            const hay = `${it.title} ${it.moduleType} ${it.relativePath}`.toLowerCase();
+            if (args.match && !hay.includes(args.match)) return false;
+            if (args.exclude && hay.includes(args.exclude)) return false;
+            return true;
+          })
+          .map((it) => it.key);
+      }
+
+      const summary = await syncCourses(client, scans, {
+        outDir: args.outDir,
+        dryRun: isDryRun,
+        concurrency: args.concurrency,
+        force: args.force,
         linkFormat: args.linkFormat,
         includeHtmlSnapshots: args.includeHtmlSnapshots,
         naming: args.naming,
-        filters: args.filters,
+        selectedKeys,
+        onProgress: (ev) => {
+          if (ev.phase === 'item-done') {
+            console.log(`  [${ev.completed}/${ev.total}] Saved: ${ev.savedPath}`);
+          } else if (ev.phase === 'item-skip') {
+            console.log(`  [${ev.completed}/${ev.total}] Skipped (unchanged): ${ev.item?.title}`);
+          } else if (ev.phase === 'item-error') {
+            console.error(`  [${ev.completed}/${ev.total}] FAILED: ${ev.item?.title} — ${ev.error}`);
+          }
+        },
       });
-      scans.push(scan);
-    }
 
-    let selectedKeys: string[] | undefined;
-    if (args.match || args.exclude) {
-      selectedKeys = scans
-        .flatMap((s) => s.items)
-        .filter((it) => {
-          const hay = `${it.title} ${it.moduleType} ${it.relativePath}`.toLowerCase();
-          if (args.match && !hay.includes(args.match)) return false;
-          if (args.exclude && hay.includes(args.exclude)) return false;
-          return true;
-        })
-        .map((it) => it.key);
-    }
-
-    const summary = await syncCourses(client, scans, {
-      outDir: args.outDir,
-      dryRun: isDryRun,
-      concurrency: args.concurrency,
-      force: args.force,
-      linkFormat: args.linkFormat,
-      includeHtmlSnapshots: args.includeHtmlSnapshots,
-      naming: args.naming,
-      selectedKeys,
-      onProgress: (ev) => {
-        if (ev.phase === 'item-done') {
-          console.log(`  [${ev.completed}/${ev.total}] Saved: ${ev.savedPath}`);
-        } else if (ev.phase === 'item-skip') {
-          console.log(`  [${ev.completed}/${ev.total}] Skipped (unchanged): ${ev.item?.title}`);
-        } else if (ev.phase === 'item-error') {
-          console.error(`  [${ev.completed}/${ev.total}] FAILED: ${ev.item?.title} — ${ev.error}`);
-        }
-      },
-    });
-
-    console.log('');
-    console.log(isDryRun ? '=== DRY RUN SUMMARY (nothing downloaded, manifest untouched) ===' : '=== SYNC SUMMARY ===');
-    for (const report of summary.courses) {
-      const types = Object.entries(report.byModuleType)
-        .map(([k, v]) => `${k}: ${v}`)
-        .join(', ');
+      console.log('');
+      console.log(isDryRun ? '=== DRY RUN SUMMARY (nothing downloaded, manifest untouched) ===' : '=== SYNC SUMMARY ===');
+      for (const report of summary.courses) {
+        const types = Object.entries(report.byModuleType)
+          .map(([k, v]) => `${k}: ${v}`)
+          .join(', ');
+        console.log(
+          `Course [${report.courseId}] ${report.courseName} [${report.source}]: ${report.totalItems} items (${report.newItems} new, ${report.modifiedItems} modified, ${report.unchangedItems} unchanged), ${report.sectionCount} sections / ${report.subsectionCount} subsections, known size: ${formatBytes(report.knownBytes)}`,
+        );
+        if (types) console.log(`  Breakdown: ${types}`);
+        for (const w of report.warnings) console.log(`  Warning: ${w}`);
+      }
+      if (!isDryRun) {
+        console.log(
+          `Done in ${(summary.durationMs / 1000).toFixed(1)}s — downloaded: ${summary.downloaded}, skipped: ${summary.skipped}, failed: ${summary.failed}, written: ${formatBytes(summary.bytesWritten)}`,
+        );
+      }
+      const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
       console.log(
-        `Course [${report.courseId}] ${report.courseName} [${report.source}]: ${report.totalItems} items (${report.newItems} new, ${report.modifiedItems} modified, ${report.unchangedItems} unchanged), ${report.sectionCount} sections / ${report.subsectionCount} subsections, known size: ${formatBytes(report.knownBytes)}`,
+        `Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
       );
-      if (types) console.log(`  Breakdown: ${types}`);
-      for (const w of report.warnings) console.log(`  Warning: ${w}`);
+      if (logger.filePath) console.log(`Log file: ${logger.filePath}`);
+      if (summary.failed > 0) process.exitCode = 1;
+      return;
+    } finally {
+      logger.close();
     }
-    if (!isDryRun) {
-      console.log(
-        `Done in ${(summary.durationMs / 1000).toFixed(1)}s — downloaded: ${summary.downloaded}, skipped: ${summary.skipped}, failed: ${summary.failed}, written: ${formatBytes(summary.bytesWritten)}`,
-      );
-    }
-    const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
-    console.log(
-      `Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
-    );
-    if (summary.failed > 0) process.exitCode = 1;
-    return;
   }
 
   throw new Error(`Unknown command "${args.command}". Run with --help for usage.`);

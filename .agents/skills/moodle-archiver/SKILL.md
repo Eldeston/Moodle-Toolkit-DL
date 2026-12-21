@@ -18,7 +18,7 @@ It works **even when `enablewebservices=0` and `enablemobilewebservice=0`** by u
 > **Confirmation Gate:** Every live CLI command (`probe`, `courses`, `dry-run`, `sync`) prompts for `yes` before contacting Moodle (non-interactive runs fail closed unless `--yes` is passed after explicit user confirmation). `gui` sends zero Moodle requests on startup and confirms once inside the browser `#confirm-gate` modal.
 
 - **Private `.env` config:** Copy `.env.example` → `.env` (git-ignored) to store defaults and credentials. Prefer `MOODLE_COOKIES_FILE=./Cookies.txt` over storing a raw password.
-- **Generated outputs:** Real syncs write `courses/.moodle-archiver-manifest.json`, per-course `<Course>/_audit.json`, and Obsidian-ready standard GFM `_Index.md` files (root, course, section, and subsection — zero `[[wikilinks]]`).
+- **Generated outputs:** Real syncs write `courses/.moodle-archiver-manifest.json`, per-course `<Course>/_audit.json`, and Obsidian-ready standard GFM `<Folder> Index.md` files (root, course, section, and subsection — zero `[[wikilinks]]`).
 
 ```powershell
 # 1. Probe any Moodle site (no login required)
@@ -59,11 +59,15 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 - `--only <types>` / `--skip <types>` — Filter content types (matches GUI checkboxes: `resource`, `folder`, `assign`, `page`, `url`, `quiz`, `book`, `forum`, `lesson`, `workshop`, `summaries`, `labels`, `descriptionLinks`).
 - `--force` — Re-download items even if already recorded in the manifest / `_audit.json`.
 - `--port <n>` — Override local GUI port (default: `4310`).
+- `--log-dir <dir>` — Directory for rotating JSONL run logs (default: `./logs`, git-ignored).
+- `--log-files <n>` — Number of rotating run log files to keep (min `1`, default `4`).
+- `--log-level <level>` — `debug` | `info` | `warn` | `error` (default: `info`).
+- `--debug` — Shortcut for `--log-level debug` (also saves redacted HTML/JSON snapshots).
 
 ## Build & Verify
 ```powershell
 pnpm run typecheck
-pnpm test   # 19/19 offline tests
+pnpm test   # 20/20 offline tests
 pnpm run build
 ```
 

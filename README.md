@@ -34,9 +34,9 @@ Standalone **Node.js / TypeScript** Moodle course archiver (CLI + local web GUI)
   - Optional custom template: `{course}`, `{section}`, `{subsection}`, `{index}`, `{title}`
   - **Human-error noise cleaner (`--clean-names` / GUI toggle):** Strips copy-paste artifacts (`Copy of`, `Copy (2) of`, `(1)`, `(2)`, `[1]`, `- copy`, `_copy`, `final_final`, repeated separators) while preserving meaningful labels like `Lecture 1` and `2026`.
 - **Obsidian-Ready Standard Markdown Indexes (No Wikilinks):**
-  - `<outDir>/_Index.md` — Links to all archived courses + unified **All Assessments, Submissions & Deadlines** table.
-  - `<Course>/_Index.md` — Course summary merged at top → `---` ruler → **Assessments & Deadlines** table → full hierarchical **Course Outline**.
-  - `<Section>/_Index.md` & `<Subsection>/_Index.md` — Section/subsection summary merged at top → `---` ruler → contents outline.
+  - `<outDir>/Moodle Archive Index.md` — Links to all archived courses + unified **All Assessments, Submissions & Deadlines** table.
+  - `<Course>/<Course> Index.md` — Course summary merged at top → `---` ruler → **Assessments & Deadlines** table → full hierarchical **Course Outline**.
+  - `<Section>/<Section> Index.md` & `<Subsection>/<Subsection> Index.md` — Section/subsection summary merged at top → `---` ruler → contents outline.
   - Strictly **standard GitHub Flavored Markdown** links (`[Title](encoded/relative/path.ext)`), zero `[[wikilinks]]`.
 - **Per-Course Audit Mapping (`<Course>/_audit.json`):** Maps every item's stable key, source URL, local path, status (`downloaded` / `skipped` / `failed`), size, hash, ETag, and `Last-Modified` so incremental syncs work even if the root manifest is deleted or a course folder is moved.
 - **Built-in Safety Guards:**
@@ -68,8 +68,8 @@ When you run `probe` or sign in, the tool reports these flags from Moodle's publ
 
 | Moodle Item | Exported As | Notes |
 | --- | --- | --- |
-| Course summary | Merged into `<Course>/_Index.md` + `_Course Summary.md` | Converted to Markdown |
-| Section & subsection summaries | Merged into `_Index.md` + `_Section Summary.md` | Nested `mod_subsection` folders preserved |
+| Course summary | Merged into `<Course>/<Course> Index.md` + `_Course Summary.md` | Converted to Markdown |
+| Section & subsection summaries | Merged into `<Folder> Index.md` (above `---`) | No standalone `_Section Summary.md`; nested `mod_subsection` folders preserved |
 | Labels / text & media areas | `Notes/*.md` | Embedded links & `/pluginfile.php/` assets captured |
 | Files (`resource`) | Original binary file | Respects `site` vs `original` naming & MIME sniffing |
 | Folders (`folder`) | Activity subfolder + `_Description.md` | Preserves internal folder structure |
@@ -82,7 +82,7 @@ When you run `probe` or sign in, the tool reports these flags from Moodle's publ
 | Lessons (`lesson`) | `_Lesson.md` | Follows same-origin `pageid=` links with cycle guard |
 | Workshops (`workshop`) | `_Workshop.md` + attachments | Captures instructions and `mod_workshop` files |
 | Embedded links / files in descriptions | `Links/` (`.url`/`.html`) & `Embedded/` (binary files) | Skips `/theme/`, `/user/`, `/core_admin/`; warns on `draftfile.php` |
-| Form / poll modules (`feedback`, `choice`, `survey`, `questionnaire`) | Noted **unlinked** in `_Index.md` | Not fetched or downloaded |
+| Form / poll modules (`feedback`, `choice`, `survey`, `questionnaire`) | Noted **unlinked** in `<Folder> Index.md` | Not fetched or downloaded |
 
 *(Not yet implemented: `yt-dlp` external video stream downloading, interactive H5P/SCORM package playback.)*
 
@@ -166,6 +166,10 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 | `--force` | off | Re-download items even if already recorded in manifest/`_audit.json` |
 | `--yes` / `--accept-live-notice` | off | Acknowledge live-site confirmation prompt in non-interactive shells |
 | `--port <port>` | `4310` | Local loopback port for GUI server |
+| `--log-dir <dir>` | `./logs` | Folder for rotating JSONL run logs (git-ignored) |
+| `--log-files <n>` | `4` | Max run log files to keep (`min: 1`, default: `4`) |
+| `--log-level <level>` | `info` | `debug`, `info`, `warn`, or `error` |
+| `--debug` | off | Shortcut for `--log-level debug` (also saves redacted HTML/JSON snapshots for diagnostics) |
 
 ---
 
@@ -175,7 +179,7 @@ All automated tests run **100% offline** using synthetic fixtures and a local lo
 
 ```powershell
 pnpm run typecheck   # Strict TypeScript check (tsc --noEmit)
-pnpm test            # 19 offline unit/integration tests (node:test)
+pnpm test            # 20 offline unit/integration tests (node:test)
 pnpm run build       # Compile to dist/ and copy GUI asset
 ```
 

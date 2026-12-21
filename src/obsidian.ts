@@ -4,7 +4,21 @@ import { htmlToMarkdown } from './html.js';
 import { joinRelativePath, sanitizeSegment, toFsPath } from './paths.js';
 import type { ArchiveItem, CourseScanResult } from './types.js';
 
-export const INDEX_FILENAME = '_Index.md';
+/** Legacy fixed index name (pre-v1.0.3); removed automatically when a named index is written. */
+export const LEGACY_INDEX_FILENAME = '_Index.md';
+/** Legacy standalone section summary file (pre-v1.0.7); now merged into `<Section> Index.md`. */
+export const LEGACY_SECTION_SUMMARY_FILENAME = '_Section Summary.md';
+/** Root vault index (no single course to name it after). */
+export const ROOT_INDEX_FILENAME = 'Moodle Archive Index.md';
+
+/**
+ * Build a descriptive index filename from its folder label, e.g.
+ * "AI Systems" -> "AI Systems Index.md", "01 Week 1" -> "01 Week 1 Index.md".
+ */
+export function indexFileName(folderLabel: string): string {
+  const label = sanitizeSegment(folderLabel, { maxLength: 110, fallback: 'Course' });
+  return `${label} Index.md`;
+}
 
 /**
  * Encode a POSIX relative path for standard GitHub Flavored Markdown links
@@ -97,16 +111,18 @@ function collectAssessments(
 }
 
 export interface GeneratedIndexFile {
-  /** POSIX path relative to outDir (e.g. "_Index.md" or "Course/01 Week 1/_Index.md"). */
+  /** POSIX path relative to outDir (e.g. "Moodle Archive Index.md" or "Course/01 Week 1/01 Week 1 Index.md"). */
   relPath: string;
   content: string;
+  /** True for section and subsection index files (used to clean up legacy `_Section Summary.md`). */
+  isSection?: boolean;
 }
 
 /**
  * Pure generator for Obsidian-ready standard GFM index files:
- *  - Root `<outDir>/_Index.md` (all courses + all assessments/deadlines/submissions)
- *  - Course `<Course>/_Index.md` (course summary at top + `---` + assessments + full outline)
- *  - Section & subsection `<.../_Index.md>` (section summary at top + `---` + contents outline)
+ *  - Root `<outDir>/Moodle Archive Index.md` (all courses + all assessments/deadlines/submissions)
+ *  - Course `<Course>/<Course> Index.md` (course summary at top + `---` + assessments + full outline)
+ *  - Section & subsection `<.../<Section> Index.md>` (section summary at top + `---` + contents outline)
  */
 export function buildObsidianIndexes(
   scans: CourseScanResult[],
@@ -119,7 +135,7 @@ export function buildObsidianIndexes(
 
   for (const scan of scans) {
     const courseFolder = sanitizeSegment(scan.course.fullname, { fallback: `course-${scan.course.id}` });
-    const courseIndexRel = joinRelativePath([courseFolder, INDEX_FILENAME]);
+    const courseIndexRel = joinRelativePath([courseFolder, indexFileName(courseFolder)]);
     const courseAssessments = collectAssessments(scan, courseFolder, actualPaths);
     allAssessments.push(...courseAssessments);
 
@@ -147,7 +163,9 @@ export function buildObsidianIndexes(
       notedBySectionKey.set(sk, arr);
     }
 
-    // Build section & subsection _Index.md files.
+    // Build section & subsection index files (named after their own folder).
+    const sectionIndexRel = (pathParts: string[]): string =>
+      joinRelativePath([courseFolder, ...pathParts, indexFileName(pathParts[pathParts.length - 1] ?? courseFolder)]);
     const childSubsectionsByParent = new Map<string, typeof scan.sections>();
     for (const sec of scan.sections) {
       if (sec.parentId) {
@@ -159,7 +177,7 @@ export function buildObsidianIndexes(
 
     for (const sec of scan.sections) {
       const secDirRel = joinRelativePath([courseFolder, ...sec.pathParts]);
-      const secIndexRel = joinRelativePath([secDirRel, INDEX_FILENAME]);
+      const secIndexRel = sectionIndexRel(sec.pathParts);
       const parts: string[] = [`# ${sec.title}`];
 
       const summaryMd = sec.summaryHtml.trim() ? htmlToMarkdown(sec.summaryHtml, baseUrl).trim() : '';
@@ -171,7 +189,7 @@ export function buildObsidianIndexes(
       const outlineLines: string[] = ['## Contents'];
       const childSubs = childSubsectionsByParent.get(sec.id) ?? [];
       for (const child of childSubs) {
-        const childIndexRel = joinRelativePath([courseFolder, ...child.pathParts, INDEX_FILENAME]);
+        const childIndexRel = sectionIndexRel(child.pathParts);
         outlineLines.push(`- **Subsection:** [${child.title}](${markdownRelativeLink(secDirRel, childIndexRel)})`);
       }
       const secItems = itemsBySectionKey.get(sec.pathParts.join('/')) ?? [];
@@ -187,10 +205,10 @@ export function buildObsidianIndexes(
         outlineLines.push('_No downloadable items in this section._');
       }
       parts.push(outlineLines.join('\n'));
-      outputs.push({ relPath: secIndexRel, content: `${parts.join('\n\n')}\n` });
+      outputs.push({ relPath: secIndexRel, content: `${parts.join('\n\n')}\n`, isSection: true });
     }
 
-    // Build course _Index.md (summary at top, horizontal rule, assessments + outline below).
+    // Build course index (summary at top, horizontal rule, assessments + outline below).
     const courseParts: string[] = [`# ${scan.course.fullname}`];
     const courseSummaryMd = scan.courseSummaryHtml?.trim()
       ? htmlToMarkdown(scan.courseSummaryHtml, baseUrl).trim()
@@ -206,11 +224,11 @@ export function buildObsidianIndexes(
 
     const outlineLines: string[] = ['## Course Outline'];
     for (const sec of topSections) {
-      const secIndexRel = joinRelativePath([courseFolder, ...sec.pathParts, INDEX_FILENAME]);
+      const secIndexRel = sectionIndexRel(sec.pathParts);
       outlineLines.push(`- [${sec.title}](${markdownRelativeLink(courseFolder, secIndexRel)})`);
       const childSubs = childSubsectionsByParent.get(sec.id) ?? [];
       for (const child of childSubs) {
-        const childIndexRel = joinRelativePath([courseFolder, ...child.pathParts, INDEX_FILENAME]);
+        const childIndexRel = sectionIndexRel(child.pathParts);
         outlineLines.push(`  - [${child.title}](${markdownRelativeLink(courseFolder, childIndexRel)})`);
         for (const item of itemsBySectionKey.get(child.pathParts.join('/')) ?? []) {
           const target = actualPaths.get(item.key) ?? joinRelativePath([courseFolder, item.relativePath]);
@@ -232,7 +250,7 @@ export function buildObsidianIndexes(
     outputs.push({ relPath: courseIndexRel, content: `${courseParts.join('\n\n')}\n` });
   }
 
-  // Build root vault _Index.md.
+  // Build root vault index.
   const rootParts: string[] = ['# Moodle Archive Index'];
   rootParts.push(`Source: ${baseUrl}\n\n_Updated: ${new Date().toISOString()}_`);
   rootParts.push('---');
@@ -240,7 +258,7 @@ export function buildObsidianIndexes(
   if (allAssessments.length > 0) {
     rootParts.push(`## All Assessments, Submissions & Deadlines\n\n${renderAssessmentTable(allAssessments, '')}`);
   }
-  outputs.unshift({ relPath: INDEX_FILENAME, content: `${rootParts.join('\n\n')}\n` });
+  outputs.unshift({ relPath: ROOT_INDEX_FILENAME, content: `${rootParts.join('\n\n')}\n` });
 
   return outputs;
 }
@@ -254,5 +272,15 @@ export async function writeObsidianIndexes(
     const absPath = toFsPath(outDir, idx.relPath, useLongPaths);
     await fs.mkdir(path.dirname(absPath), { recursive: true });
     await fs.writeFile(absPath, idx.content, 'utf8');
+    // Remove the stale legacy `_Index.md` next to the new named index (archives synced before v1.0.3).
+    if (path.posix.basename(idx.relPath) !== LEGACY_INDEX_FILENAME) {
+      const legacyRel = joinRelativePath([path.posix.dirname(idx.relPath), LEGACY_INDEX_FILENAME]);
+      await fs.rm(toFsPath(outDir, legacyRel, useLongPaths), { force: true }).catch(() => undefined);
+    }
+    // Remove stale standalone `_Section Summary.md` now that summaries are merged into `<Section> Index.md` (v1.0.7).
+    if (idx.isSection) {
+      const legacySummaryRel = joinRelativePath([path.posix.dirname(idx.relPath), LEGACY_SECTION_SUMMARY_FILENAME]);
+      await fs.rm(toFsPath(outDir, legacySummaryRel, useLongPaths), { force: true }).catch(() => undefined);
+    }
   }
 }

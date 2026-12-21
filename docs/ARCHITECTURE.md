@@ -17,7 +17,7 @@ flowchart LR
     D --> E["Naming Pipeline (layered rules + cleaner)"]
     E --> F["syncCourses (dry-run OR streaming .part writer)"]
     F --> G["Manifest (.moodle-archiver-manifest.json) + Per-Course _audit.json"]
-    F --> H["Obsidian _Index.md Generator (GFM links only)"]
+    F --> H["Obsidian Index Generator (GFM links only)"]
 ```
 
 ---
@@ -28,6 +28,7 @@ flowchart LR
 | --- | --- |
 | [types.ts](../src/types.ts) | Shared TypeScript interfaces (`SiteProbe`, `CourseSummary`, `CourseSectionNode`, `ArchiveItem`, `NotedFormItem`, `NamingSettings`, `ContentFilters`, `SyncOptions`, `SyncSummary`, `ArchiveManifest`). |
 | [env.ts](../src/env.ts) | Zero-dependency `.env` parser & loader (`loadEnvFile`, `parseEnvContent`, `readEnvConfig`). Never overrides already-set `process.env` vars and never logs secret values. |
+| [logger.ts](../src/logger.ts) | Rotating JSONL run logger (`createRunLogger`, `rotateLogs`, `redactUrl`, `redactText`). Keeps min 1 / default 4 log files, redacts passwords/cookies/sesskeys/tokens, and saves redacted HTML/JSON snapshots at `debug` level. |
 | [paths.ts](../src/paths.ts) | Windows-safe sanitization (`cleanLabel` strips HTML & invisible/zero-width Unicode, `sanitizeSegment` handles reserved device names/chars/dots/truncation), collision avoidance (`ensureUniqueRelativePath`), `isPathInside` traversal guard, and `\\?\` extended-length path helper. |
 | [naming.ts](../src/naming.ts) | Single layered naming pipeline (`resolveNamingSettings`, `cleanHumanErrorNoise`, `formatFolderSegment`, `formatLayeredFileName`, `buildNamingPreview`). Handles `site` vs `original`, folder/file order indexing, padding, course prefix, custom templates, double-extension collapse, and messy-filename preview. |
 | [html.ts](../src/html.ts) | Turndown HTML→Markdown converter, dynamic attribute normalizer (`normalizeMoodleHtmlForHash`), standalone HTML snapshot renderer, safe `http(s)` URL validator, and `.url`/`.html` link export builder. |
@@ -36,8 +37,8 @@ flowchart LR
 | [mobile.ts](../src/mobile.ts) | Optional `MoodleMobileApiClient` adapter for sites with `enablewebservices=1` and `enablemobilewebservice=1`. |
 | [scanner.ts](../src/scanner.ts) | Layered scanner: `parseAjaxCourseState()` (`core_courseformat_get_state` + recursive `mod_subsection`), `parseCourseDom()` (summaries, labels, fallback discovery), `parseAssignmentHtml()` (splits instructions+deadlines from graded feedback+grade+submitted indicator, excludes student submission files), `extractEmbeddedAssets()` (inline `/pluginfile.php/`, video/file embeds, `draftfile.php` warning), bounded 3-worker activity expansion (`folder`, `page`, `url`, `quiz`, `book`, `forum`, `lesson`, `workshop`), and unlinked `notedForms` (`feedback`, `choice`, `survey`, `questionnaire`). |
 | [manifest.ts](../src/manifest.ts) | Atomic `.tmp` → rename persistence for root `.moodle-archiver-manifest.json` and per-course `<Course>/_audit.json`. Entries with unsafe stored paths (`..`, absolute, drive letters, backslashes) are dropped on load via `isSafeRelativePath()`. |
-| [obsidian.ts](../src/obsidian.ts) | Pure generator for standard GFM `_Index.md` files at root, course, section, and subsection levels (summary merged at top + `---` ruler + assessment/deadline table + outline + unlinked form notes). Zero wikilinks. |
-| [downloader.ts](../src/downloader.ts) | `syncCourses()` engine: dry-run reporting, `selectedKeys` filtering, streaming `.part` atomic file writes (3-minute timeout), login-page HTML guard, MIME extension sniffing, `Retry-After` backoff on `429`, repeated-block alert after 3 hits, `_audit.json` hydration/writes, and post-sync `_Index.md` generation. |
+| [obsidian.ts](../src/obsidian.ts) | Pure generator for standard GFM `<Folder> Index.md` files at root, course, section, and subsection levels (summary merged at top + `---` ruler + assessment/deadline table + outline + unlinked form notes). Zero wikilinks. |
+| [downloader.ts](../src/downloader.ts) | `syncCourses()` engine: dry-run reporting, `selectedKeys` filtering, streaming `.part` atomic file writes (3-minute timeout), login-page HTML guard, MIME extension sniffing, `Retry-After` backoff on `429`, repeated-block alert after 3 hits, `_audit.json` hydration/writes, and post-sync `<Folder> Index.md` generation. |
 | [server.ts](../src/server.ts) | Local HTTP + SSE server strictly bound to `127.0.0.1`. Every request passes `checkLoopbackRequest()` (Host allow-list, Origin / `Sec-Fetch-Site` check, JSON-only `POST`). Maintains a 400-entry structured console log ring buffer streamed over SSE. |
 | [cli.ts](../src/cli.ts) | CLI entry point with fail-closed `requireLiveSiteConfirmation()` gate before `probe`, `courses`, `dry-run`, `sync`, and `gui`. Hidden password prompt when using `--login`. |
 | [gui/index.html](../src/gui/index.html) | Zero-CDN dark dashboard with full-screen `#confirm-gate` modal, live warning banner, site probe, tabbed auth, course picker, layered naming + live sample preview, filterable/checkable dry-run table, SSE progress bar, and collapsible side Console Dashboard. |
@@ -60,7 +61,7 @@ flowchart LR
 | `GET /api/courses` | Lists enrolled courses via AJAX with DOM fallback. |
 | `POST /api/naming/preview` | Updates layered `naming` / `filters` and returns live sample paths. |
 | `POST /api/dry-run` | Scans selected courses read-only and returns report + item preview list. |
-| `POST /api/sync` | Downloads selected items (`selectedKeys`) into `outDir`, writes `_audit.json` and `_Index.md` files. |
+| `POST /api/sync` | Downloads selected items (`selectedKeys`) into `outDir`, writes `_audit.json` and `<Folder> Index.md` files. |
 | `POST /api/sync/cancel` | Aborts the active `AbortController` cleanly (partial manifest/audit preserved). |
 | `GET /api/sync/events` | SSE stream emitting `ready`, `console`, `scan`, `progress`, and `done`. |
 | `GET /api/archive` | Reads manifest summary (enforces `isPathInside` containment). |
@@ -87,7 +88,7 @@ flowchart LR
 
 ## Offline Test Coverage (`test/core.test.ts`)
 
-19 automated tests (run via `pnpm test`, 100% offline):
+20 automated tests (run via `pnpm test`, 100% offline):
 1. Path sanitization (HTML tags, reserved names, invalid chars, trailing dots, extension-preserving truncation)
 2. Case-insensitive collision avoidance & path traversal guard
 3. HTML→Markdown conversion, stable hash normalization, and unsafe URL blocking
@@ -101,9 +102,10 @@ flowchart LR
 11. `/api/naming/preview` live endpoint
 12. Safety guards (invisible Unicode, double extensions, MIME sniffing, login HTML guard, embeds, `draftfile.php`)
 13. `parseAssignmentHtml` (deadlines, instructions/feedback split, grade, submitted indicator, student submission exclusion)
-14. Obsidian `_Index.md` hierarchy (summary + `---` ruler, assessments/deadlines table, unlinked form notes, zero wikilinks)
+14. Obsidian `<Folder> Index.md` hierarchy (summary + `---` ruler, assessments/deadlines table, unlinked form notes, zero wikilinks)
 15. `detectAccessWarning` (`429` + `Retry-After`, `403` WAF/CAPTCHA, `401`, `503` maintenance)
 16. One-shot cached `probe()` and accurate `GET`/`POST` request counter (local loopback mock)
 17. Rolling 7-day request history accumulation & pruning (no secrets persisted)
 18. GUI request guard: foreign `Host` (DNS rebinding), cross-origin / `null` `Origin`, cross-site `Sec-Fetch-Site`, and non-JSON `POST` rejected; legit `127.0.0.1` / `localhost` requests allowed
 19. Tampered manifest / `_audit.json` paths dropped on load and `toFsPath()` refuses writes outside `outDir`
+20. Rotating file logger (min 1, default 4), secret redaction in URLs/text/objects, and debug snapshot saving

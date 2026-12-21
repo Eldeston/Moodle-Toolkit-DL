@@ -418,7 +418,7 @@
             <input id="moodle-url" class="grow" type="url" placeholder="https://moodle.example.edu" title="Your Moodle site's base https:// URL" />
             <button id="probe-btn" title="Checks Moodle version, login type, and Web Services/Mobile API status once (cached in .moodle-archiver-site-cache.json)">Probe</button>
           </div>
-          <label for="out-dir">Output Directory <span class="tip" tabindex="0" data-tip="Local folder where course directories, _Index.md files, _audit.json maps, and .moodle-archiver-manifest.json are saved. Keep it git-ignored.">?</span></label>
+          <label for="out-dir">Output Directory <span class="tip" tabindex="0" data-tip="Local folder where course directories, &lt;Folder&gt; Index.md files, _audit.json maps, and .moodle-archiver-manifest.json are saved. Keep it git-ignored.">?</span></label>
           <input id="out-dir" type="text" placeholder="C:\...\courses" title="Target folder for archived courses (default: ./courses)" />
           <div id="probe-box" class="meta-list hidden"></div>
           <div id="probe-msg" class="msg"></div>
@@ -561,7 +561,7 @@
               <input id="force-sync" type="checkbox" /> Force
             </label>
             <button id="dry-run-btn" disabled title="Scan selected courses and preview every item without downloading files or modifying _audit.json">Run Dry-Run</button>
-            <button id="sync-btn" class="primary" disabled title="Download all checked items into Output Directory and update _audit.json and _Index.md files">Start Sync</button>
+            <button id="sync-btn" class="primary" disabled title="Download all checked items into Output Directory and update _audit.json and &lt;Folder&gt; Index.md files">Start Sync</button>
             <button id="cancel-btn" class="danger hidden" title="Abort the active sync safely (partial .part files are cleaned up)">Cancel</button>
           </span>
         </h2>
@@ -607,7 +607,7 @@
           <div class="guide-col">
             <h3>Generated Structure</h3>
             <ul>
-              <li><code>_Index.md</code> at root, course, section &amp; subsection (summary at top, <code>---</code> ruler, outline below; standard GFM links only — zero wikilinks).</li>
+              <li><code>&lt;Folder&gt; Index.md</code> at root, course, section &amp; subsection (summary at top, <code>---</code> ruler, outline below; standard GFM links only — zero wikilinks).</li>
               <li><code>_audit.json</code> inside each course maps keys → local files for incremental re-syncs.</li>
               <li>Assignments split into <code>_Assessment Instructions.md</code> (with deadlines) and <code>_Graded Feedback.md</code> (submitted status, grade, feedback).</li>
             </ul>
@@ -616,7 +616,7 @@
             <h3>What Is Skipped / Guarded</h3>
             <ul>
               <li>Student's own uploaded submission files are excluded (keeps <code>Brief/</code> &amp; <code>Feedback/</code>).</li>
-              <li>Poll/form modules (<code>feedback</code>, <code>choice</code>, <code>survey</code>, <code>questionnaire</code>) are noted unlinked in <code>_Index.md</code>.</li>
+              <li>Poll/form modules (<code>feedback</code>, <code>choice</code>, <code>survey</code>, <code>questionnaire</code>) are noted unlinked in <code>&lt;Folder&gt; Index.md</code>.</li>
               <li>Downloads stream atomically via <code>.part</code> files with login-HTML guard, MIME extension sniffing &amp; <code>429</code>/<code>403</code> warnings.</li>
             </ul>
           </div>

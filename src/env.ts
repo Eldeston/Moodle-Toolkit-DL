@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { clampLogFiles, parseLogLevel, type RunLogLevel } from './logger.js';
 
 export interface EnvConfig {
   url?: string;
@@ -13,6 +14,9 @@ export interface EnvConfig {
   linkFormat?: 'url' | 'html';
   includeHtmlSnapshots?: boolean;
   port?: number;
+  logDir?: string;
+  logFiles?: number;
+  logLevel?: RunLogLevel;
 }
 
 /**
@@ -84,5 +88,8 @@ export function readEnvConfig(env: NodeJS.ProcessEnv = process.env): EnvConfig {
     linkFormat: linkFmt === 'html' ? 'html' : linkFmt === 'url' ? 'url' : undefined,
     includeHtmlSnapshots: snapRaw === 'true' || snapRaw === '1' || snapRaw === 'yes',
     port: Number.isInteger(portRaw) && portRaw > 0 && portRaw < 65536 ? portRaw : undefined,
+    logDir: env.MOODLE_LOG_DIR?.trim() || undefined,
+    logFiles: env.MOODLE_LOG_FILES !== undefined && env.MOODLE_LOG_FILES.trim() !== '' ? clampLogFiles(env.MOODLE_LOG_FILES) : undefined,
+    logLevel: parseLogLevel(env.MOODLE_LOG_LEVEL),
   };
 }

@@ -7,6 +7,15 @@ import { CookieJar } from './cookies.js';
 import { syncCourses } from './downloader.js';
 import { readEnvConfig } from './env.js';
 import {
+  DEFAULT_LOG_FILES,
+  DEFAULT_LOG_LEVEL,
+  NOOP_LOGGER,
+  clampLogFiles,
+  createRunLogger,
+  type RunLogLevel,
+  type RunLogger,
+} from './logger.js';
+import {
   DEFAULT_REQUEST_WINDOW_DAYS,
   addRequestHistoryDelta,
   loadManifest,
@@ -47,6 +56,14 @@ export interface GuiServerOptions {
   host?: string;
   defaultUrl?: string;
   outDir?: string;
+  /** Optional pre-created rotating file logger. */
+  logger?: RunLogger;
+  /** Directory for rotating run logs when `logger` is not supplied. */
+  logDir?: string;
+  /** Maximum number of rotating log files to keep (min 1, default 4). */
+  logFiles?: number;
+  /** Minimum log level written to file (default: info). */
+  logLevel?: RunLogLevel;
 }
 
 interface ServerState {
@@ -69,6 +86,8 @@ interface ServerState {
   rollingStats: RequestStats;
   pendingDelta: RequestStats;
   requestWindowDays: number;
+  logger: RunLogger;
+  logFiles: number;
 }
 
 const MAX_BODY_BYTES = 1_048_576; // 1 MiB
@@ -171,6 +190,8 @@ function pushLog(state: ServerState, level: LogLevel, source: string, message: s
   if (state.logs.length > MAX_LOGS) {
     state.logs.splice(0, state.logs.length - MAX_LOGS);
   }
+  const fileLevel: RunLogLevel = level === 'ok' ? 'info' : level;
+  state.logger.log(fileLevel, source, 'ui-log', { message });
   broadcastEvent(state, 'console', entry);
 }
 
@@ -215,6 +236,18 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       ? normalizeBaseUrl(envCfg.url)
       : '';
   const initialOutDir = path.resolve(options.outDir ?? envCfg.outDir ?? path.join(process.cwd(), 'courses'));
+  const logFiles = clampLogFiles(options.logFiles ?? envCfg.logFiles ?? DEFAULT_LOG_FILES);
+  const ownsLogger = !options.logger;
+  const logger =
+    options.logger ??
+    (options.logDir || envCfg.logDir
+      ? createRunLogger({
+          dir: options.logDir ?? envCfg.logDir!,
+          maxFiles: logFiles,
+          level: options.logLevel ?? envCfg.logLevel ?? DEFAULT_LOG_LEVEL,
+          label: 'gui',
+        })
+      : NOOP_LOGGER);
 
   const initialHistory = await loadRequestHistory(initialOutDir, DEFAULT_REQUEST_WINDOW_DAYS);
 
@@ -237,6 +270,8 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
     rollingStats: { ...initialHistory.rollingTotal },
     pendingDelta: { get: 0, post: 0, total: 0 },
     requestWindowDays: DEFAULT_REQUEST_WINDOW_DAYS,
+    logger,
+    logFiles,
   };
 
   const flushRequestHistory = async (): Promise<void> => {
@@ -271,6 +306,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
     const client = new MoodleClient({
       baseUrl,
       cookieJar,
+      logger: state.logger,
       onRequest: ({ method, status, stats }) => {
         if (method === 'GET') {
           state.requestStats.get += 1;
@@ -381,6 +417,9 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           requestStats: state.requestStats,
           rollingStats: state.rollingStats,
           requestWindowDays: state.requestWindowDays,
+          logFile: state.logger.filePath,
+          logFiles: state.logFiles,
+          logLevel: state.logger.level,
         });
         return;
       }
@@ -892,6 +931,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       }
       state.sseClients.clear();
       await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (ownsLogger) state.logger.close();
     },
   };
 }

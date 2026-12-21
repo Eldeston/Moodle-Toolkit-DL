@@ -1,10 +1,12 @@
+import * as cheerio from 'cheerio';
 import { createWriteStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
-import { detectAccessWarning, isLoginPageHtml, type MoodleClient } from './client.js';
+import { detectAccessWarning, extractPageTitle, isLoginPageHtml, type MoodleClient } from './client.js';
+import { describeError, redactUrl } from './logger.js';
 import {
   loadCourseAudit,
   loadManifest,
@@ -99,6 +101,57 @@ export function isUnexpectedHtmlResponse(contentType: string | null, finalUrl: s
   if (/\/login\/index\.php/i.test(finalUrl)) return true;
   if (mime === 'text/html' && (!bodyHint || isLoginPageHtml(bodyHint, finalUrl))) return true;
   return false;
+}
+
+/**
+ * True when a `/pluginfile.php/` URL intentionally serves an uploaded `.html`/`.htm`
+ * file resource (not a login page and not a `mod/resource/view.php` wrapper).
+ */
+export function isDirectHtmlFileResource(finalUrl: string, isLogin: boolean): boolean {
+  if (isLogin) return false;
+  try {
+    const parsed = new URL(finalUrl);
+    return /\/pluginfile\.php\//i.test(parsed.pathname) && /\.html?$/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Moodle serves an HTML wrapper page for `mod_resource` files configured as
+ * Embed, In frame, Open in popup, or New window. Extract the underlying
+ * same-origin `/pluginfile.php/` URL so the binary file can be downloaded.
+ */
+export function extractResourceDownloadUrl(html: string, pageUrl: string, origin: string): string | null {
+  const $ = cheerio.load(html);
+  const candidates: Array<string | undefined> = [];
+
+  // Primary embedded media / document containers.
+  candidates.push($('#resourceobject').attr('data'));
+  $('object[data], embed[src], iframe[src], video source[src], audio source[src], img.resourceimage[src]').each(
+    (_, el) => {
+      const node = $(el);
+      candidates.push(node.attr('data') || node.attr('src'));
+    },
+  );
+  // Moodle's fallback workaround links ("Click X to view the file.").
+  $('.resourceworkaround a[href], .resourcecontent a[href], #region-main a[href*="/pluginfile.php/"]').each((_, el) => {
+    candidates.push($(el).attr('href'));
+  });
+
+  for (const raw of candidates) {
+    if (!raw || !raw.trim()) continue;
+    let parsed: URL;
+    try {
+      parsed = new URL(raw.trim(), pageUrl);
+    } catch {
+      continue;
+    }
+    if (parsed.origin !== origin) continue;
+    if (!/\/pluginfile\.php\//i.test(parsed.pathname)) continue;
+    return parsed.href;
+  }
+  return null;
 }
 
 export function buildCourseReport(scan: CourseScanResult, manifest: ArchiveManifest): DryRunCourseReport {
@@ -238,6 +291,13 @@ export async function syncCourses(
   const errors: SyncSummary['errors'] = [];
 
   options.onProgress?.({ phase: 'start', completed: 0, total: workQueue.length, bytesWritten: 0 });
+  client.logger.info('sync', 'sync.start', {
+    outDir: options.outDir,
+    courses: scans.length,
+    queuedItems: workQueue.length,
+    concurrency,
+    force: Boolean(options.force),
+  });
 
   let cursor = 0;
   const runWorker = async (): Promise<void> => {
@@ -420,6 +480,7 @@ export async function syncCourses(
           consecutiveBlocks += 1;
           if (consecutiveBlocks >= 3 && !blockAlertIssued) {
             blockAlertIssued = true;
+            client.logger.error('sync', 'sync.block-alert', { consecutiveBlocks, lastItem: item.title, error: message });
             options.onProgress?.({
               phase: 'item-error',
               completed,
@@ -432,6 +493,14 @@ export async function syncCourses(
         } else {
           consecutiveBlocks = 0;
         }
+        client.logger.error('sync', 'item.failed', {
+          courseId: item.courseId,
+          moduleType: item.moduleType,
+          title: item.title,
+          url: item.url ? redactUrl(item.url) : undefined,
+          relativePath: item.relativePath,
+          ...describeError(err),
+        });
         recordAudit({
           key: item.key,
           moduleType: item.moduleType,
@@ -470,13 +539,22 @@ export async function syncCourses(
     await saveCourseAudit(options.outDir, folder, file);
   }
 
-  // Generate Obsidian-ready standard GFM _Index.md files at root, course, section & subsection levels.
+  // Generate Obsidian-ready standard GFM <Folder> Index.md files at root, course, section & subsection levels.
   const actualPaths = new Map<string, string>();
   for (const entry of Object.values(manifest.entries)) {
     actualPaths.set(entry.key, entry.relativePath);
   }
   const indexes = buildObsidianIndexes(scans, client.baseUrl, actualPaths);
   await writeObsidianIndexes(options.outDir, indexes, useLongPaths);
+  client.logger.info('sync', 'sync.complete', {
+    durationMs: Date.now() - startedAt,
+    downloaded,
+    skipped,
+    failed,
+    bytesWritten,
+    indexesWritten: indexes.length,
+    aborted: Boolean(options.signal?.aborted),
+  });
 
   options.onProgress?.({
     phase: 'complete',
@@ -516,16 +594,27 @@ async function streamDownloadWithRetry(
   lastModified: string | null;
 }> {
   let lastError: unknown;
+  let activeUrl = item.url!;
+  let unwrapped = false;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
     let partPath: string | null = null;
     try {
-      const { response, finalUrl } = await client.request(
-        item.url!,
+      let { response, finalUrl } = await client.request(
+        activeUrl,
         { method: 'GET' },
         { signal, timeoutMs: DOWNLOAD_TIMEOUT_MS },
       );
       if (!response.ok) {
         const warning = detectAccessWarning(response.status, response.headers, '', finalUrl);
+        client.logger.warn('download', 'download.http-error', {
+          title: item.title,
+          url: redactUrl(finalUrl),
+          status: response.status,
+          attempt,
+          maxAttempts,
+          warningKind: warning?.kind,
+          retryAfterMs: warning?.retryAfterMs,
+        });
         if (warning) {
           if (warning.kind === 'rate-limit' && attempt < maxAttempts) {
             await new Promise((r) => setTimeout(r, warning.retryAfterMs ?? 2000 * attempt));
@@ -537,14 +626,80 @@ async function streamDownloadWithRetry(
         throw new Error(`HTTP ${response.status} from ${finalUrl}`);
       }
 
-      const contentType = response.headers.get('content-type');
-      const contentDisposition = response.headers.get('content-disposition');
+      let contentType = response.headers.get('content-type');
+      let contentDisposition = response.headers.get('content-disposition');
+      let preReadBody: Buffer | null = null;
       if (item.kind === 'file' && isUnexpectedHtmlResponse(contentType, finalUrl)) {
         const previewText = await response.text();
-        if (isLoginPageHtml(previewText, finalUrl)) {
+        const isLogin = isLoginPageHtml(previewText, finalUrl);
+        if (isLogin) {
+          client.logger.error('download', 'download.unexpected-html', {
+            title: item.title,
+            url: redactUrl(finalUrl),
+            contentType,
+            loginPage: true,
+          });
           throw new Error('Session expired mid-sync (server returned Moodle login page instead of file).');
         }
-        throw new Error(`Expected binary file but received HTML page from ${finalUrl}`);
+
+        if (isDirectHtmlFileResource(finalUrl, false)) {
+          // Direct uploaded .html/.htm resource on /pluginfile.php/ (not a wrapper or login page).
+          client.logger.info('download', 'download.html-file-resource', {
+            title: item.title,
+            url: redactUrl(finalUrl),
+            contentType,
+          });
+          preReadBody = Buffer.from(previewText, 'utf8');
+        } else {
+          // Unwrap Moodle mod_resource HTML wrapper pages (Embed / Frame / Popup / New window).
+          const embeddedUrl = !unwrapped ? extractResourceDownloadUrl(previewText, finalUrl, client.origin) : null;
+          if (embeddedUrl) {
+            unwrapped = true;
+            client.logger.info('download', 'download.unwrapped-resource', {
+              title: item.title,
+              wrapperUrl: redactUrl(finalUrl),
+              fileUrl: redactUrl(embeddedUrl),
+            });
+            activeUrl = embeddedUrl;
+            const unwrappedRes = await client.request(
+              embeddedUrl,
+              { method: 'GET' },
+              { signal, timeoutMs: DOWNLOAD_TIMEOUT_MS },
+            );
+            if (!unwrappedRes.response.ok) {
+              throw new Error(`HTTP ${unwrappedRes.response.status} from unwrapped resource ${unwrappedRes.finalUrl}`);
+            }
+            response = unwrappedRes.response;
+            finalUrl = unwrappedRes.finalUrl;
+            contentType = response.headers.get('content-type');
+            contentDisposition = response.headers.get('content-disposition');
+          }
+
+          if (isUnexpectedHtmlResponse(contentType, finalUrl)) {
+            const fallbackHtml = embeddedUrl ? await response.text() : previewText;
+            const isFallbackLogin = isLoginPageHtml(fallbackHtml, finalUrl);
+            if (isDirectHtmlFileResource(finalUrl, isFallbackLogin)) {
+              client.logger.info('download', 'download.html-file-resource', {
+                title: item.title,
+                url: redactUrl(finalUrl),
+                contentType,
+              });
+              preReadBody = Buffer.from(fallbackHtml, 'utf8');
+            } else {
+              client.logger.error('download', 'download.unexpected-html', {
+                title: item.title,
+                url: redactUrl(finalUrl),
+                contentType,
+                loginPage: isFallbackLogin,
+                pageTitle: extractPageTitle(fallbackHtml),
+                pluginfileLinks: (fallbackHtml.match(/\/pluginfile\.php\//gi) ?? []).length,
+                unwrappedAttempted: Boolean(embeddedUrl),
+              });
+              client.logger.snapshot(`unexpected-html-${item.moduleId ?? 'file'}.html`, fallbackHtml);
+              throw new Error(`Expected binary file but received HTML page from ${finalUrl}`);
+            }
+          }
+        }
       }
 
       let targetRel = joinRelativePath([courseFolder, item.relativePath]);
@@ -572,12 +727,16 @@ async function streamDownloadWithRetry(
       partPath = `${absPath}.part`;
       await fs.mkdir(path.dirname(absPath), { recursive: true });
 
-      if (response.body) {
-        await pipeline(
-          Readable.fromWeb(response.body as unknown as WebReadableStream),
-          createWriteStream(partPath),
-          signal ? { signal } : undefined,
-        );
+      if (preReadBody !== null) {
+        await fs.writeFile(partPath, preReadBody);
+      } else if (response.body) {
+        const src = Readable.fromWeb(response.body as unknown as WebReadableStream);
+        const dest = createWriteStream(partPath);
+        if (signal) {
+          await pipeline(src, dest, { signal });
+        } else {
+          await pipeline(src, dest);
+        }
       } else {
         const buf = Buffer.from(await response.arrayBuffer());
         await fs.writeFile(partPath, buf);
@@ -599,14 +758,23 @@ async function streamDownloadWithRetry(
       }
       lastError = err;
       if (signal?.aborted) break;
-      // Do not blindly retry expired-session or hard-block/maintenance errors.
+      // Do not blindly retry expired-session, hard-block/maintenance, or un-wrappable HTML wrapper errors.
       if (
         err instanceof Error &&
-        /Session expired mid-sync|Access blocked|Unauthorized|maintenance/i.test(err.message)
+        /Session expired mid-sync|Access blocked|Unauthorized|maintenance|Expected binary file but received HTML page/i.test(
+          err.message,
+        )
       ) {
         break;
       }
       if (attempt < maxAttempts) {
+        client.logger.warn('download', 'download.retry', {
+          title: item.title,
+          url: item.url ? redactUrl(item.url) : undefined,
+          attempt,
+          maxAttempts,
+          ...describeError(err),
+        });
         await new Promise((r) => setTimeout(r, 350 * attempt));
       }
     }

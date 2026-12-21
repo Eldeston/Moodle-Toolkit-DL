@@ -25,6 +25,8 @@ responses.log
 _audit.json
 MoodleDL.log
 MoodleDownloader.log
+/logs
+moodle-archiver-*.log
 
 # Local reference modules (not needed for the standalone tool)
 /modules/

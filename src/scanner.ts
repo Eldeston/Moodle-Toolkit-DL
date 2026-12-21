@@ -1,5 +1,6 @@
 import * as cheerio from 'cheerio';
 import { detectAccessWarning, isLoginPageHtml, type MoodleClient } from './client.js';
+import { describeError, redactUrl } from './logger.js';
 import {
   buildLinkExport,
   buildStandaloneHtml,
@@ -225,6 +226,7 @@ export function parseCourseDom(
   sections: CourseSectionNode[];
   modules: DiscoveredModule[];
   sectionSummaries: Map<string, string>;
+  sectionSummariesByNumber: Map<number, string>;
   labels: Array<{
     id: string;
     sectionId: string;
@@ -249,6 +251,7 @@ export function parseCourseDom(
   const sections: CourseSectionNode[] = [];
   const modules: DiscoveredModule[] = [];
   const sectionSummaries = new Map<string, string>();
+  const sectionSummariesByNumber = new Map<number, string>();
   const labels: Array<{
     id: string;
     sectionId: string;
@@ -266,8 +269,8 @@ export function parseCourseDom(
   sectionEls.forEach((el, idx) => {
     const node = $(el);
     const sectionId =
-      node.attr('data-sectionid') ||
       node.attr('data-id') ||
+      node.attr('data-sectionid') ||
       node.attr('id')?.replace(/^section-/, '') ||
       String(idx);
     const numberAttr = node.attr('data-section') ?? node.attr('data-number') ?? String(idx);
@@ -301,12 +304,25 @@ export function parseCourseDom(
       pathParts = [formatFolderSegment(sectionTitle, sectionNum, naming)];
     }
 
-    const summaryEl = node
-      .find('> .content > .summary, > .section-item > .summary, .course-description-item.summarytext .description-inner')
-      .first();
-    const summaryHtml = summaryEl.length > 0 ? summaryEl.html() || '' : '';
+    const summaryCandidates = node
+      .find(
+        '> .content > .summary, > .section-item > .summary, [data-for="sectioninfo"] .summarytext, [data-for="sectioninfo"] .description, .course-description-item.summarytext .description-inner',
+      )
+      .toArray();
+    const summaryEl = summaryCandidates.find((cand) => {
+      const closestSec = $(cand).closest('li.section[data-sectionid], li.section[id^="section-"], section[data-sectionid]');
+      return closestSec.length === 0 || closestSec[0] === el;
+    });
+    const summaryHtml = summaryEl ? $(summaryEl).html() || '' : '';
     if (summaryHtml.trim()) {
       sectionSummaries.set(sectionId, summaryHtml);
+      const dataSectionId = node.attr('data-sectionid');
+      if (dataSectionId && dataSectionId !== sectionId) {
+        sectionSummaries.set(dataSectionId, summaryHtml);
+      }
+      if (!isSubsection && Number.isFinite(sectionNum)) {
+        sectionSummariesByNumber.set(sectionNum, summaryHtml);
+      }
     }
 
     sections.push({
@@ -385,7 +401,7 @@ export function parseCourseDom(
     });
   });
 
-  return { courseTitle, courseSummaryHtml, sections, modules, sectionSummaries, labels };
+  return { courseTitle, courseSummaryHtml, sections, modules, sectionSummaries, sectionSummariesByNumber, labels };
 }
 
 function safeAbsoluteUrl(raw: string, baseUrl: string): string | undefined {
@@ -517,6 +533,31 @@ export async function scanCourse(
   }
 
   const domData = parseCourseDom(pageRes.text, client.baseUrl, naming);
+  client.logger.snapshot(`course-${course.id}.html`, pageRes.text);
+  const $courseDom = cheerio.load(pageRes.text);
+  const summarySelectorHits = {
+    courseContentSummary: $courseDom('.course-content > .summary').length,
+    courseHeaderSummary: $courseDom('#course-header-summary').length,
+    courseDescription: $courseDom('.course-description').length,
+    blockCourseSummary: $courseDom('.block_course_summary .content .no-overflow').length,
+    sectionContentSummary: $courseDom('li.section > .content > .summary').length,
+    sectionItemSummary: $courseDom('li.section > .section-item > .summary').length,
+    summarytextInner: $courseDom('.course-description-item.summarytext .description-inner').length,
+    sectionDescItem: $courseDom('[data-for="sectioninfo"] .summarytext, [data-for="sectioninfo"] .description').length,
+    modSubsection: $courseDom('[data-component="mod_subsection"], .delegated-section').length,
+    sectionElements: $courseDom('li.section[data-sectionid], li.section[id^="section-"], section[data-sectionid]').length,
+  };
+  client.logger.info('scan', 'course.dom-parsed', {
+    courseId: course.id,
+    courseTitle: domData.courseTitle,
+    courseSummaryChars: domData.courseSummaryHtml.trim().length,
+    domSections: domData.sections.length,
+    domSubsections: domData.sections.filter((s) => s.isSubsection).length,
+    domSectionSummaries: domData.sectionSummaries.size,
+    domLabels: domData.labels.length,
+    domModules: domData.modules.length,
+    summarySelectorHits,
+  });
   const resolvedCourse: CourseSummary = {
     ...course,
     fullname: course.fullname || domData.courseTitle || `Course ${course.id}`,
@@ -533,18 +574,65 @@ export async function scanCourse(
       signal,
     );
     const parsedState = typeof rawState === 'string' ? (JSON.parse(rawState) as RawCourseFormatState) : rawState;
+    client.logger.snapshot(`course-${course.id}-state.json`, JSON.stringify(parsedState, null, 2));
     const ajaxResult = parseAjaxCourseState(parsedState, client.baseUrl, naming);
+    const ajaxRawSections = parsedState.section ?? [];
+    const ajaxSectionsWithSummary = ajaxRawSections.filter((s) => Boolean(s.summary && s.summary.trim())).length;
+    const ajaxSectionKeys = ajaxRawSections[0] ? Object.keys(ajaxRawSections[0]) : [];
+    client.logger.info('scan', 'course.ajax-parsed', {
+      courseId: course.id,
+      ajaxSections: ajaxResult.sections.length,
+      ajaxSubsections: ajaxResult.sections.filter((s) => s.isSubsection).length,
+      ajaxModules: ajaxResult.modules.length,
+      ajaxSectionsWithSummary,
+      ajaxSectionKeys,
+      hiddenSections: ajaxRawSections.filter((s) => s.uservisible === false).length,
+      hiddenModules: (parsedState.cm ?? []).filter((cm) => cm.uservisible === false).length,
+    });
     if (ajaxResult.sections.length > 0 || ajaxResult.modules.length > 0) {
       source = 'ajax';
-      sections = ajaxResult.sections.map((s) => ({
-        ...s,
-        summaryHtml: s.summaryHtml || domData.sectionSummaries.get(s.id) || '',
-      }));
+      sections = ajaxResult.sections.map((s) => {
+        const fromDomById = domData.sectionSummaries.get(s.id) || '';
+        const fromDomByNum = !s.isSubsection ? domData.sectionSummariesByNumber.get(s.number) || '' : '';
+        const fromDom = fromDomById || fromDomByNum;
+        const merged = s.summaryHtml || fromDom;
+        if (!merged.trim() && client.logger.isDebug()) {
+          client.logger.debug('scan', 'section.summary-missing', {
+            courseId: course.id,
+            sectionId: s.id,
+            sectionNumber: s.number,
+            sectionTitle: s.title,
+            isSubsection: s.isSubsection,
+            inAjax: Boolean(s.summaryHtml?.trim()),
+            inDomById: Boolean(fromDomById.trim()),
+            inDomByNum: Boolean(fromDomByNum.trim()),
+          });
+        }
+        return {
+          ...s,
+          summaryHtml: merged,
+        };
+      });
       modules = ajaxResult.modules;
+    } else {
+      client.logger.warn('scan', 'course.ajax-empty', { courseId: course.id, fallback: 'dom' });
     }
   } catch (err) {
-    warnings.push(`AJAX state fetch failed; used DOM fallback (${(err as Error).message}).`);
+    const msg = `AJAX state fetch failed; used DOM fallback (${(err as Error).message}).`;
+    warnings.push(msg);
+    client.logger.warn('scan', 'course.ajax-failed', { courseId: course.id, fallback: 'dom', ...describeError(err) });
   }
+
+  client.logger.info('scan', 'course.summary-audit', {
+    courseId: course.id,
+    source,
+    courseSummaryFound: Boolean(domData.courseSummaryHtml.trim()),
+    totalSections: sections.length,
+    sectionsWithSummary: sections.filter((s) => Boolean(s.summaryHtml.trim())).length,
+    subsectionsTotal: sections.filter((s) => s.isSubsection).length,
+    subsectionsWithSummary: sections.filter((s) => s.isSubsection && Boolean(s.summaryHtml.trim())).length,
+    filtersSummariesEnabled: filters.summaries,
+  });
 
   const sectionById = new Map(sections.map((s) => [s.id, s]));
   const items: ArchiveItem[] = [];
@@ -657,28 +745,11 @@ export async function scanCourse(
     }
   }
 
-  // 1. Section & subsection summaries.
+  // 1. Section & subsection summaries (merged directly into `<Section> Index.md` above `---`;
+  //    no standalone `_Section Summary.md` file is generated — still extract embedded links/files).
   if (filters.summaries) {
     for (const section of sections) {
       if (!section.summaryHtml.trim()) continue;
-      const md = htmlToMarkdown(section.summaryHtml, client.baseUrl, section.title);
-      if (!md) continue;
-      items.push({
-        key: `course:${course.id}:section-summary:${section.id}`,
-        courseId: course.id,
-        courseName: resolvedCourse.fullname,
-        courseShortName: resolvedCourse.shortname,
-        sectionPath: section.pathParts,
-        sectionTitle: section.title,
-        moduleType: 'section_summary',
-        kind: 'markdown',
-        title: `${section.title} — Summary`,
-        relativePath: joinRelativePath([...section.pathParts, '_Section Summary.md']),
-        content: md,
-        contentHash: sha1(normalizeMoodleHtmlForHash(section.summaryHtml)),
-        sizeBytes: Buffer.byteLength(md, 'utf8'),
-        isMetaFile: true,
-      });
       pushDescriptionLinks(
         section.summaryHtml,
         section.pathParts,
@@ -862,6 +933,15 @@ export async function scanCourse(
         expandedByIndex[idx] = result;
       } catch (err) {
         warnings.push(`Failed to expand ${mod.module} "${mod.name}": ${(err as Error).message}`);
+        client.logger.error('scan', 'module.expand-failed', {
+          courseId: course.id,
+          moduleId: mod.id,
+          moduleType: mod.module,
+          rawModule: mod.rawModule,
+          title: mod.name,
+          url: mod.url ? redactUrl(mod.url) : undefined,
+          ...describeError(err),
+        });
         expandedByIndex[idx] = [];
       }
     }
@@ -870,6 +950,18 @@ export async function scanCourse(
   for (const batch of expandedByIndex) {
     if (batch) items.push(...batch);
   }
+
+  client.logger.info('scan', 'course.scan-complete', {
+    courseId: course.id,
+    courseName: resolvedCourse.fullname,
+    source,
+    expandActivities,
+    items: items.length,
+    sections: sections.length,
+    subsections: sections.filter((s) => s.isSubsection).length,
+    notedForms: notedForms.length,
+    warnings: warnings.length,
+  });
 
   return {
     course: resolvedCourse,

@@ -1,5 +1,6 @@
 import * as cheerio from 'cheerio';
 import { CookieJar } from './cookies.js';
+import { NOOP_LOGGER, describeError, redactUrl, type RunLogger } from './logger.js';
 import { cleanLabel } from './paths.js';
 import type { CourseSummary, SiteProbe } from './types.js';
 
@@ -15,6 +16,8 @@ export interface MoodleClientOptions {
   userAgent?: string;
   timeoutMs?: number;
   onRequest?: (info: { method: string; url: string; status: number; stats: RequestStats }) => void;
+  /** Structured run logger (file). Defaults to a no-op logger. */
+  logger?: RunLogger;
 }
 
 const DEFAULT_USER_AGENT = 'MoodleArchiver/0.1 (+Node.js; personal course backup)';
@@ -38,6 +41,12 @@ export function extractSesskey(html: string): string | null {
   const linkMatch = html.match(/logout\.php\?[^"'<>]*\bsesskey=([A-Za-z0-9]+)/i);
   if (linkMatch?.[1]) return linkMatch[1];
   return null;
+}
+
+/** Extract the <title> text of an HTML page for diagnostics. */
+export function extractPageTitle(html: string): string | undefined {
+  const m = html.match(/<title[^>]*>([^<]*)<\/title>/i);
+  return m?.[1] ? cleanLabel(m[1]).slice(0, 200) || undefined : undefined;
 }
 
 /**
@@ -110,6 +119,7 @@ export class MoodleClient {
   public readonly baseUrl: string;
   public readonly origin: string;
   public readonly cookieJar: CookieJar;
+  public readonly logger: RunLogger;
   private readonly userAgent: string;
   private readonly timeoutMs: number;
   private readonly onRequest?: MoodleClientOptions['onRequest'];
@@ -124,6 +134,7 @@ export class MoodleClient {
     this.userAgent = options.userAgent ?? DEFAULT_USER_AGENT;
     this.timeoutMs = options.timeoutMs ?? 30_000;
     this.onRequest = options.onRequest;
+    this.logger = options.logger ?? NOOP_LOGGER;
   }
 
   get sesskey(): string | null {
@@ -175,14 +186,31 @@ export class MoodleClient {
       const timeoutSignal = AbortSignal.timeout(reqTimeoutMs);
       const signal = options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal;
 
-      const response = await fetch(currentUrl, {
-        ...init,
-        method: currentMethod,
-        body: currentBody,
-        headers,
-        redirect: 'manual',
-        signal,
-      });
+      const startedAt = Date.now();
+      let response: Response;
+      try {
+        response = await fetch(currentUrl, {
+          ...init,
+          method: currentMethod,
+          body: currentBody,
+          headers,
+          redirect: 'manual',
+          signal,
+        });
+      } catch (err) {
+        const timedOut = timeoutSignal.aborted && !options.signal?.aborted;
+        this.logger.error('http', timedOut ? 'request.timeout' : options.signal?.aborted ? 'request.aborted' : 'request.failed', {
+          method: currentMethod,
+          url: redactUrl(currentUrl),
+          hop,
+          ms: Date.now() - startedAt,
+          timeoutMs: reqTimeoutMs,
+          cookiesSent: Boolean(cookieHeader),
+          ...describeError(err),
+        });
+        throw err;
+      }
+      const elapsedMs = Date.now() - startedAt;
 
       this.requestStats.total += 1;
       if (currentMethod === 'GET') this.requestStats.get += 1;
@@ -197,8 +225,41 @@ export class MoodleClient {
       this.cookieJar.ingestResponse(response, currentUrl);
 
       const location = response.headers.get('location');
-      if (response.status >= 300 && response.status < 400 && location) {
-        currentUrl = new URL(location, currentUrl).href;
+      const isRedirect = response.status >= 300 && response.status < 400 && Boolean(location);
+      const nextUrl = isRedirect ? new URL(location!, currentUrl).href : undefined;
+      const logLevel = response.status >= 500 || response.status === 429 || response.status === 403 || response.status === 401
+        ? 'warn'
+        : response.status >= 400
+          ? 'warn'
+          : 'info';
+      this.logger.log(logLevel, 'http', isRedirect ? 'request.redirect' : 'request', {
+        method: currentMethod,
+        url: redactUrl(currentUrl),
+        status: response.status,
+        ms: elapsedMs,
+        hop,
+        cookiesSent: Boolean(cookieHeader),
+        setCookie: response.headers.getSetCookie?.().length ?? 0,
+        contentType: response.headers.get('content-type') ?? undefined,
+        contentLength: response.headers.get('content-length') ?? undefined,
+        location: nextUrl ? redactUrl(nextUrl) : undefined,
+        retryAfter: response.headers.get('retry-after') ?? undefined,
+      });
+      if (nextUrl) {
+        const next = new URL(nextUrl);
+        if (/\/login\/index\.php/i.test(next.pathname) && !/\/login\/index\.php/i.test(new URL(currentUrl).pathname)) {
+          this.logger.warn('http', 'redirect.to-login', {
+            from: redactUrl(currentUrl),
+            hint: 'Moodle redirected to the login page: session missing/expired or the page requires extra permissions.',
+          });
+        }
+        if (next.origin !== this.origin) {
+          this.logger.info('http', 'redirect.cross-origin', { from: redactUrl(currentUrl), to: redactUrl(nextUrl) });
+        }
+      }
+
+      if (isRedirect && nextUrl) {
+        currentUrl = nextUrl;
         if (response.status === 301 || response.status === 302 || response.status === 303) {
           currentMethod = 'GET';
           currentBody = undefined;
@@ -220,6 +281,19 @@ export class MoodleClient {
     if (detectedSesskey && new URL(finalUrl).origin === this.origin) {
       this.cachedSesskey = detectedSesskey;
     }
+    const contentType = response.headers.get('content-type') ?? '';
+    const isHtml = /html/i.test(contentType) || /^\s*<(!doctype|html)/i.test(text.slice(0, 200));
+    const loginPage = isHtml && isLoginPageHtml(text, finalUrl);
+    this.logger.log(loginPage ? 'warn' : 'info', 'http', 'page', {
+      url: redactUrl(url.startsWith('http') ? url : new URL(url, `${this.baseUrl}/`).href),
+      finalUrl: redactUrl(finalUrl),
+      status: response.status,
+      bytes: Buffer.byteLength(text, 'utf8'),
+      title: isHtml ? extractPageTitle(text) : undefined,
+      loginPage,
+      sesskeyFound: Boolean(detectedSesskey),
+      bodyClasses: isHtml ? text.match(/<body[^>]*class="([^"]{0,400})"/i)?.[1] : undefined,
+    });
     return { text, finalUrl, status: response.status };
   }
 
@@ -271,6 +345,7 @@ export class MoodleClient {
       }
     } catch (err) {
       notes.push(`Could not reach public config endpoint: ${(err as Error).message}`);
+      this.logger.warn('probe', 'public-config.failed', describeError(err));
     }
 
     // Best-effort version check via public UPGRADING.md (Moodle 4.5+).
@@ -284,8 +359,9 @@ export class MoodleClient {
           moodleVersion = versionMatch[1];
         }
       }
-    } catch {
+    } catch (err) {
       // Optional fingerprint; safe to ignore.
+      this.logger.info('probe', 'version-fingerprint.unavailable', describeError(err));
     }
 
     if (enableWebServices && enableMobileWebService) {
@@ -308,6 +384,7 @@ export class MoodleClient {
       notes,
     };
     this.cachedProbe = result;
+    this.logger.info('probe', 'probe.result', { ...result });
     return result;
   }
 
@@ -319,11 +396,17 @@ export class MoodleClient {
     const loginUrl = `${this.baseUrl}/login/index.php`;
     const page = await this.getText(loginUrl);
     if (page.status >= 400) {
+      this.logger.error('auth', 'login.page-failed', { status: page.status });
       return { ok: false, message: `Login page returned HTTP ${page.status}.` };
     }
 
     const $ = cheerio.load(page.text);
     const loginToken = $('input[name="logintoken"]').attr('value') ?? '';
+    this.logger.info('auth', 'login.form', {
+      loginTokenPresent: Boolean(loginToken),
+      formAction: redactUrl(new URL($('form#login, form[action*="login"]').first().attr('action') || loginUrl, loginUrl).href),
+      ssoButtons: $('.potentialidp a, .login-identityprovider-btn').length,
+    });
     const form = new URLSearchParams();
     form.set('username', username);
     form.set('password', password);
@@ -339,6 +422,14 @@ export class MoodleClient {
 
     if (isLoginPageHtml(html, finalUrl) || !sesskey) {
       const errorText = cleanLabel(cheerio.load(html)('.loginerrors, [role="alert"]').first().text());
+      this.logger.error('auth', 'login.failed', {
+        status: response.status,
+        finalUrl: redactUrl(finalUrl),
+        stillOnLoginPage: isLoginPageHtml(html, finalUrl),
+        sesskeyFound: Boolean(sesskey),
+        moodleError: errorText || undefined,
+      });
+      this.logger.snapshot('login-failed.html', html);
       return {
         ok: false,
         message: errorText || 'Login failed (invalid credentials, SSO required, or missing sesskey).',
@@ -346,6 +437,7 @@ export class MoodleClient {
     }
 
     this.cachedSesskey = sesskey;
+    this.logger.info('auth', 'login.ok', { finalUrl: redactUrl(finalUrl), cookieNames: this.cookieJar.getCookieNames() });
     return { ok: true, message: 'Authenticated with Moodle session cookie.', sesskey };
   }
 
@@ -355,15 +447,18 @@ export class MoodleClient {
   async checkSession(): Promise<{ authenticated: boolean; sesskey: string | null; userHint?: string }> {
     const { text, finalUrl, status } = await this.getText(`${this.baseUrl}/my/`);
     if (status >= 400 || isLoginPageHtml(text, finalUrl)) {
+      this.logger.warn('auth', 'session.invalid', { status, finalUrl: redactUrl(finalUrl), reason: status >= 400 ? 'http-error' : 'login-page' });
       return { authenticated: false, sesskey: null };
     }
     const sesskey = extractSesskey(text);
     if (!sesskey) {
+      this.logger.warn('auth', 'session.invalid', { status, finalUrl: redactUrl(finalUrl), reason: 'no-sesskey-in-page' });
       return { authenticated: false, sesskey: null };
     }
     const $ = cheerio.load(text);
     const userHint =
       cleanLabel($('.usertext, .usermenu .logininfo, [data-title="profile"]').first().text()) || undefined;
+    this.logger.info('auth', 'session.ok', { userHintFound: Boolean(userHint) });
     return { authenticated: true, sesskey, userHint };
   }
 
@@ -390,19 +485,43 @@ export class MoodleClient {
     );
 
     if (!response.ok) {
+      this.logger.error('ajax', 'ajax.http-error', { method: methodName, args, status: response.status });
       throw new Error(`AJAX ${methodName} failed with HTTP ${response.status}`);
     }
 
-    const payload = (await response.json()) as Array<{
+    const rawBody = await response.text();
+    this.logger.snapshot(`ajax-${methodName}.json`, rawBody);
+    let payload: Array<{
       error?: boolean;
       exception?: { message?: string; errorcode?: string };
       data?: T;
     }>;
-    const result = payload[0];
-    if (!result) throw new Error(`AJAX ${methodName} returned an empty response.`);
+    try {
+      payload = JSON.parse(rawBody);
+    } catch (err) {
+      this.logger.error('ajax', 'ajax.invalid-json', {
+        method: methodName,
+        bytes: rawBody.length,
+        startsWith: rawBody.slice(0, 200),
+        ...describeError(err),
+      });
+      throw new Error(`AJAX ${methodName} returned non-JSON (possibly a login/error page).`);
+    }
+    const result = Array.isArray(payload) ? payload[0] : undefined;
+    if (!result) {
+      this.logger.error('ajax', 'ajax.empty', { method: methodName, bytes: rawBody.length });
+      throw new Error(`AJAX ${methodName} returned an empty response.`);
+    }
     if (result.error) {
+      this.logger.error('ajax', 'ajax.exception', {
+        method: methodName,
+        args,
+        errorcode: result.exception?.errorcode,
+        message: result.exception?.message,
+      });
       throw new Error(result.exception?.message || result.exception?.errorcode || `AJAX ${methodName} error`);
     }
+    this.logger.info('ajax', 'ajax.ok', { method: methodName, args, bytes: rawBody.length, dataType: typeof result.data });
     return result.data as T;
   }
 
@@ -432,16 +551,23 @@ export class MoodleClient {
         });
       }
       if (byId.size > 0) {
+        this.logger.info('courses', 'courses.ajax', { count: byId.size });
         return Array.from(byId.values()).sort((a, b) => a.fullname.localeCompare(b.fullname));
       }
-    } catch {
+      this.logger.warn('courses', 'courses.ajax-empty', { hint: 'AJAX returned 0 courses; falling back to HTML scraping.' });
+    } catch (err) {
       // Fall back to scraping /my/courses.php and /my/.
+      this.logger.warn('courses', 'courses.ajax-failed', { ...describeError(err), fallback: 'html-scrape' });
     }
 
     for (const candidate of ['/my/courses.php', '/my/']) {
+      const before = byId.size;
       try {
         const { text, finalUrl, status } = await this.getText(`${this.baseUrl}${candidate}`, signal);
-        if (status >= 400 || isLoginPageHtml(text, finalUrl)) continue;
+        if (status >= 400 || isLoginPageHtml(text, finalUrl)) {
+          this.logger.warn('courses', 'courses.scrape-skipped', { path: candidate, status, loginPage: status < 400 });
+          continue;
+        }
         const $ = cheerio.load(text);
         $('a[href*="/course/view.php"]').each((_, el) => {
           const href = $(el).attr('href');
@@ -467,8 +593,10 @@ export class MoodleClient {
             });
           }
         });
-      } catch {
+        this.logger.info('courses', 'courses.scraped', { path: candidate, found: byId.size - before, total: byId.size });
+      } catch (err) {
         // Keep checking fallback paths.
+        this.logger.warn('courses', 'courses.scrape-failed', { path: candidate, ...describeError(err) });
       }
     }
 

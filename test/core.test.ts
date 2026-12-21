@@ -15,12 +15,16 @@ import {
   buildNamingPreview,
   buildObsidianIndexes,
   cleanHumanErrorNoise,
+  clampLogFiles,
+  createRunLogger,
   detectAccessWarning,
   ensureUniqueRelativePath,
   extractEmbeddedAssets,
+  extractResourceDownloadUrl,
   formatLayeredFileName,
   htmlToMarkdown,
   inferExtensionFromContentType,
+  isDirectHtmlFileResource,
   isPathInside,
   isSafeRelativePath,
   isUnexpectedHtmlResponse,
@@ -34,6 +38,8 @@ import {
   parseCourseDom,
   parseEnvContent,
   readEnvConfig,
+  redactText,
+  redactUrl,
   safeHttpUrl,
   sanitizeSegment,
   saveSiteProbeCache,
@@ -202,14 +208,14 @@ test('downloader: dry-run leaves disk untouched and second sync skips unchanged 
       ],
       items: [
         {
-          key: 'course:7:summary:1',
+          key: 'course:7:note:1',
           courseId: 7,
           courseName: 'Test Course',
           sectionPath: ['01 Week 1'],
-          moduleType: 'section_summary',
+          moduleType: 'label',
           kind: 'markdown',
-          title: 'Week 1 Summary',
-          relativePath: '01 Week 1/_Section Summary.md',
+          title: 'Week 1 Note',
+          relativePath: '01 Week 1/Notes/Week 1 Note.md',
           content: '# Week 1\n\nHi\n',
           contentHash: 'abc123',
           sizeBytes: 13,
@@ -459,7 +465,7 @@ test('assignment: separates instructions+deadlines from graded feedback and excl
   );
 });
 
-test('obsidian: builds standard GFM _Index.md hierarchy with summary, ruler, deadlines, and no wikilinks', () => {
+test('obsidian: builds named "<Folder> Index.md" GFM hierarchy with summary, ruler, deadlines, and no wikilinks', () => {
   const scan: CourseScanResult = {
     course: { id: 1, fullname: 'AI Systems', viewUrl: 'https://lms.example.edu/course/view.php?id=1' },
     source: 'ajax',
@@ -524,25 +530,30 @@ test('obsidian: builds standard GFM _Index.md hierarchy with summary, ruler, dea
   const indexes = buildObsidianIndexes([scan], 'https://lms.example.edu');
   const byPath = new Map(indexes.map((f) => [f.relPath, f.content]));
 
-  const root = byPath.get('_Index.md') ?? '';
+  const root = byPath.get('Moodle Archive Index.md') ?? '';
   assert.match(root, /## All Assessments, Submissions & Deadlines/);
   assert.match(root, /Essay 1/);
   assert.match(root, /15 Sep 2026/);
   assert.match(root, /90 \/ 100/);
+  assert.match(root, /\[AI Systems\]\(AI%20Systems\/AI%20Systems%20Index\.md\)/);
 
-  const courseIdx = byPath.get('AI Systems/_Index.md') ?? '';
+  const courseIdx = byPath.get('AI Systems/AI Systems Index.md') ?? '';
   assert.match(courseIdx, /Welcome to AI Systems 2026\.\n\n---/);
   assert.match(courseIdx, /## Course Outline/);
-  assert.match(courseIdx, /\[Week 1\]\(01%20Week%201\/_Index\.md\)/);
+  assert.match(courseIdx, /\[Week 1\]\(01%20Week%201\/01%20Week%201%20Index\.md\)/);
   assert.match(courseIdx, /\[Lecture 1\]\(01%20Week%201\/01%20Lectures\/Lecture%201\.pdf\)/);
   assert.match(courseIdx, /- Course Feedback Poll \*\(form\/poll module: `feedback`, not downloaded\)\*/);
 
-  const secIdx = byPath.get('AI Systems/01 Week 1/_Index.md') ?? '';
+  const secIdx = byPath.get('AI Systems/01 Week 1/01 Week 1 Index.md') ?? '';
+  assert.match(secIdx, /\[Lectures\]\(01%20Lectures\/01%20Lectures%20Index\.md\)/);
   assert.match(secIdx, /- Course Feedback Poll \*\(form\/poll module: `feedback`, not downloaded\)\*/);
 
-  const subIdx = byPath.get('AI Systems/01 Week 1/01 Lectures/_Index.md') ?? '';
+  const subIdx = byPath.get('AI Systems/01 Week 1/01 Lectures/01 Lectures Index.md') ?? '';
   assert.match(subIdx, /Slides here\n\n---/);
   assert.match(subIdx, /\[Lecture 1\]\(Lecture%201\.pdf\)/);
+
+  // No legacy fixed-name indexes are generated any more.
+  assert.equal(indexes.some((f) => f.relPath.endsWith('_Index.md')), false);
 
   // Strictly standard Markdown links — zero wikilinks anywhere.
   for (const file of indexes) {
@@ -732,4 +743,191 @@ test('paths/manifest: tampered manifest and _audit.json paths can never escape o
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('logger: rotates run logs (min 1, default 4), redacts secrets, and saves debug snapshots', async () => {
+  assert.equal(clampLogFiles(0), 1);
+  assert.equal(clampLogFiles(-5), 1);
+  assert.equal(clampLogFiles(undefined), 4);
+  assert.equal(clampLogFiles(''), 4);
+  assert.equal(clampLogFiles(7), 7);
+
+  assert.equal(
+    redactUrl('https://lms.example.edu/lib/ajax/service.php?sesskey=abc123&info=core_courseformat_get_state&token=xyz'),
+    'https://lms.example.edu/lib/ajax/service.php?sesskey=REDACTED&info=core_courseformat_get_state&token=REDACTED',
+  );
+  assert.doesNotMatch(
+    redactText('{"sesskey":"secret99"} MoodleSession=deadbeef; name="logintoken" value="tok42"'),
+    /secret99|deadbeef|tok42/,
+  );
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-logger-test-'));
+  try {
+    // Create 6 runs with default maxFiles=4; only the newest 4 should remain.
+    const paths: string[] = [];
+    for (let i = 0; i < 6; i += 1) {
+      const log = createRunLogger({ dir: tmpDir, label: `run-${i}`, level: i === 5 ? 'debug' : 'info' });
+      assert.ok(log.filePath);
+      paths.push(log.filePath);
+      log.info('http', 'request', {
+        url: 'https://lms.example.edu/lib/ajax/service.php?sesskey=supersecret',
+        password: 'pw-should-not-appear',
+        cookiesSent: true,
+      });
+      if (i === 5) {
+        const snap = log.snapshot('course-1.html', '<html>{"sesskey":"htmlsecret"}</html>');
+        assert.ok(snap);
+        const snapText = await fs.readFile(snap, 'utf8');
+        assert.doesNotMatch(snapText, /htmlsecret/);
+      }
+      log.close();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    const remainingLogs = (await fs.readdir(tmpDir)).filter((n) => n.endsWith('.log'));
+    assert.equal(remainingLogs.length, 4);
+
+    const lastLogText = await fs.readFile(paths[5]!, 'utf8');
+    assert.doesNotMatch(lastLogText, /supersecret|pw-should-not-appear/);
+    assert.match(lastLogText, /"cookiesSent":true/);
+    assert.match(lastLogText, /"event":"snapshot\.saved"/);
+
+    // Setting maxFiles=1 rotates down to a single log file.
+    const single = createRunLogger({ dir: tmpDir, maxFiles: 1, label: 'only-one' });
+    single.close();
+    const afterMin = (await fs.readdir(tmpDir)).filter((n) => n.endsWith('.log'));
+    assert.equal(afterMin.length, 1);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('downloader: unwraps embedded mod_resource HTML wrapper pages and downloads binary PDF', async () => {
+  const origin = 'https://lms.example.edu';
+  const embedHtml = `
+    <div id="region-main">
+      <div class="resourcecontent">
+        <object id="resourceobject" data="/pluginfile.php/42/mod_resource/content/1/brief.pdf" type="application/pdf"></object>
+      </div>
+    </div>`;
+  assert.equal(
+    extractResourceDownloadUrl(embedHtml, `${origin}/mod/resource/view.php?id=1274`, origin),
+    `${origin}/pluginfile.php/42/mod_resource/content/1/brief.pdf`,
+  );
+  const workaroundHtml = `
+    <div id="region-main">
+      <div class="resourceworkaround">
+        Click <a href="https://lms.example.edu/pluginfile.php/99/mod_resource/content/2/slides.pdf">slides.pdf</a>
+      </div>
+    </div>`;
+  assert.equal(
+    extractResourceDownloadUrl(workaroundHtml, `${origin}/mod/resource/view.php?id=1271`, origin),
+    `${origin}/pluginfile.php/99/mod_resource/content/2/slides.pdf`,
+  );
+  // Cross-origin links must never be followed/unwrapped.
+  const crossOriginHtml = `<iframe src="https://evil.example/pluginfile.php/1/a.pdf"></iframe>`;
+  assert.equal(extractResourceDownloadUrl(crossOriginHtml, `${origin}/mod/resource/view.php?id=1`, origin), null);
+
+  // End-to-end download against a local loopback mock server.
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-unwrap-test-'));
+  let hits = 0;
+  const mock = http.createServer((req, res) => {
+    hits += 1;
+    if (req.url === '/mod/resource/view.php?id=10') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(
+        `<div class="resourceworkaround"><a href="/pluginfile.php/10/mod_resource/content/1/handbook.pdf">handbook.pdf</a></div>`,
+      );
+      return;
+    }
+    if (req.url === '/pluginfile.php/10/mod_resource/content/1/handbook.pdf') {
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': 'inline; filename="handbook.pdf"',
+      });
+      res.end(Buffer.from('%PDF-1.4 fake'));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', () => resolve()));
+  const port = (mock.address() as { port: number }).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  try {
+    const client = new MoodleClient({ baseUrl });
+    const scan: CourseScanResult = {
+      course: { id: 5, fullname: 'Unwrap Test', viewUrl: `${baseUrl}/course/view.php?id=5` },
+      source: 'ajax',
+      sections: [{ id: '1', number: 1, title: 'Week 1', pathParts: ['01 Week 1'], isSubsection: false, summaryHtml: '' }],
+      items: [
+        {
+          key: 'course:5:resource:10',
+          courseId: 5,
+          courseName: 'Unwrap Test',
+          sectionPath: ['01 Week 1'],
+          moduleType: 'resource',
+          kind: 'file',
+          title: 'Handbook',
+          relativePath: '01 Week 1/Handbook',
+          url: `${baseUrl}/mod/resource/view.php?id=10`,
+          filenameFromResponse: true,
+        },
+      ],
+      warnings: [],
+      scannedAt: new Date().toISOString(),
+    };
+    const summary = await syncCourses(client, [scan], { outDir: tmpDir });
+    assert.equal(summary.downloaded, 1, JSON.stringify(summary.errors));
+    assert.equal(summary.failed, 0);
+    assert.equal(hits, 2); // 1 wrapper HTML + 1 binary PDF (no wasted retries)
+    const saved = await fs.readFile(path.join(tmpDir, 'Unwrap Test', '01 Week 1', 'Handbook.pdf'), 'utf8');
+    assert.equal(saved, '%PDF-1.4 fake');
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('scanner: parseCourseDom extracts Moodle 4.5 [data-for="sectioninfo"] summaries without bleeding across sections', () => {
+  const html = `
+    <html><body>
+      <li class="section course-section main" id="section-1" data-sectionid="101" data-section="1">
+        <div class="course-section-header"><h3 class="sectionname">Week 1</h3></div>
+        <div class="content">
+          <div data-for="sectioninfo" class="course-description-item summarytext">
+            <div class="description"><p>Parent week summary text.</p></div>
+          </div>
+          <li class="section delegated-section" id="section-2" data-sectionid="102" data-section="2">
+            <div class="course-section-header"><h4 class="sectionname">Readings</h4></div>
+            <div class="content">
+              <div data-for="sectioninfo"><div class="summarytext"><p>Nested reading notes.</p></div></div>
+            </div>
+          </li>
+        </div>
+      </li>
+    </body></html>`;
+  const dom = parseCourseDom(html, 'https://lms.example.edu');
+  assert.match(dom.sectionSummaries.get('101') ?? '', /Parent week summary text/);
+  assert.match(dom.sectionSummaries.get('102') ?? '', /Nested reading notes/);
+  assert.match(dom.sectionSummariesByNumber.get(1) ?? '', /Parent week summary text/);
+
+  // Verify data-id (DB ID) takes priority over data-sectionid (section number), and both keys work.
+  const mismatchHtml = `
+    <html><body>
+      <li class="section course-section main" id="section-3" data-sectionid="3" data-id="555" data-section="3">
+        <div class="course-section-header"><h3 class="sectionname">Week 3</h3></div>
+        <div class="content">
+          <div data-for="sectioninfo"><div class="summarytext"><p>Real DB ID summary.</p></div></div>
+        </div>
+      </li>
+    </body></html>`;
+  const mismatchDom = parseCourseDom(mismatchHtml, 'https://lms.example.edu');
+  assert.match(mismatchDom.sectionSummaries.get('555') ?? '', /Real DB ID summary/);
+  assert.match(mismatchDom.sectionSummaries.get('3') ?? '', /Real DB ID summary/);
+  assert.match(mismatchDom.sectionSummariesByNumber.get(3) ?? '', /Real DB ID summary/);
+
+  // Direct uploaded .html/.htm files on /pluginfile.php/ are allowed (login pages & wrappers are not).
+  assert.equal(isDirectHtmlFileResource('https://lms.example.edu/pluginfile.php/3855/mod_resource/content/1/W06.html', false), true);
+  assert.equal(isDirectHtmlFileResource('https://lms.example.edu/pluginfile.php/3855/mod_resource/content/1/W06.html', true), false);
+  assert.equal(isDirectHtmlFileResource('https://lms.example.edu/mod/resource/view.php?id=1874', false), false);
 });
