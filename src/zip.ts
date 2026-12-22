@@ -74,10 +74,31 @@ function toDosTimeDate(date: Date): { dosTime: number; dosDate: number } {
 }
 
 async function writeChunk(stream: Writable, buf: Buffer): Promise<void> {
+  if (stream.destroyed) {
+    throw new Error('Output stream was closed while writing ZIP archive.');
+  }
   if (!stream.write(buf)) {
     await new Promise<void>((resolve, reject) => {
-      stream.once('drain', resolve);
-      stream.once('error', reject);
+      const cleanup = () => {
+        stream.off('drain', onDrain);
+        stream.off('error', onError);
+        stream.off('close', onClose);
+      };
+      const onDrain = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onClose = () => {
+        cleanup();
+        reject(new Error('Output stream closed before draining ZIP chunk.'));
+      };
+      stream.once('drain', onDrain);
+      stream.once('error', onError);
+      stream.once('close', onClose);
     });
   }
 }
@@ -496,8 +517,20 @@ export async function createCleanZipFile(
       excludePersonal: options.excludePersonal,
     });
     await new Promise<void>((resolve, reject) => {
-      ws.once('finish', resolve);
-      ws.once('error', reject);
+      const cleanup = () => {
+        ws.off('finish', onFinish);
+        ws.off('error', onError);
+      };
+      const onFinish = () => {
+        cleanup();
+        resolve();
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      ws.once('finish', onFinish);
+      ws.once('error', onError);
       ws.end();
     });
     await fs.rename(partAbs, targetAbs);

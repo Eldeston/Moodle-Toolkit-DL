@@ -142,6 +142,8 @@ export interface ArchiveItem {
   contentHash?: string;
   /** Known size in bytes if reported by Moodle or pre-rendered. */
   sizeBytes?: number;
+  /** Moodle creation, upload, or last-modified date (ISO 8601 when parseable, else cleaned date string). */
+  moodleDate?: string;
   /** Extra status/warnings discovered during scanning. */
   warning?: string;
   /** Optional file name hint when the server must supply the final name via Content-Disposition. */
@@ -290,6 +292,8 @@ export interface ManifestEntry {
   sizeBytes: number;
   etag?: string;
   lastModified?: string;
+  /** Moodle creation, upload, or last-modified date (ISO 8601 when parseable, else cleaned date string). */
+  moodleDate?: string;
   downloadedAt: string;
 }
 

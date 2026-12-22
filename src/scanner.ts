@@ -7,7 +7,9 @@ import {
   applyMarkdownCleanup,
   buildLinkExport,
   buildStandaloneHtml,
+  formatMoodleDateShort,
   htmlToMarkdown,
+  normalizeMoodleDate,
   normalizeMoodleHtmlForHash,
   safeHttpUrl,
   sha1,
@@ -72,6 +74,8 @@ export interface DiscoveredModule {
   sectionTitle?: string;
   subsectionTitle?: string;
   orderIndex: number;
+  /** Upload/modified/opened date scraped from the course page DOM when Moodle shows it. */
+  moodleDate?: string;
 }
 
 export interface ScanCourseOptions {
@@ -289,6 +293,71 @@ export function parseAjaxCourseState(
   return { sections, modules };
 }
 
+const ACTIVITY_DATE_PHRASE_RE =
+  /(?:Last\s+modified|Modified|Uploaded|Updated|Created|Opened)\s*:?\s*([^|\n•·]+?)(?=(?:\s+(?:Due|Closes|Cut-off|PDF|Word|Excel|PowerPoint|Archive|Audio|Video|Image|\d+(?:\.\d+)?\s*(?:KB|MB|GB|bytes))\b)|$)/i;
+
+/**
+ * Extract a Moodle creation/upload/modified date from an activity element on `/course/view.php`
+ * (e.g. `.resourcelinkdetails` "1.2 MB PDF document Uploaded 14/09/26, 10:30" or `<time datetime>`).
+ */
+export function extractActivityDomDate($: cheerio.CheerioAPI, act: cheerio.Cheerio<any>): string | undefined {
+  const timeAttr = act.find('time[datetime]').first().attr('datetime');
+  const fromTime = normalizeMoodleDate(timeAttr);
+  if (fromTime) return fromTime;
+
+  const modText = cleanLabel(act.find('.modified').first().text());
+  const fromMod = normalizeMoodleDate(modText);
+  if (fromMod) return fromMod;
+
+  const detailsText = cleanLabel(
+    act.find('.resourcelinkdetails, .activity-altcontent .resourcelinkdetails, .activity-info, .activity-dates').text(),
+  );
+  if (detailsText) {
+    const match = detailsText.match(ACTIVITY_DATE_PHRASE_RE);
+    if (match?.[1]) {
+      const parsed = normalizeMoodleDate(match[1]);
+      if (parsed) return parsed;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Extract a Moodle creation/upload/last-modified date from an expanded activity page
+ * (e.g. `<div class="modified">Last modified: ...</div>`, `<time datetime>`, or `Opened:` date).
+ */
+export function extractMoodlePageDate($: cheerio.CheerioAPI, fallbackHttpLastModified?: string): string | undefined {
+  const hasMain = $('#region-main').length > 0;
+  const select = (sel: string) => (hasMain ? $('#region-main').find(sel) : $(sel));
+
+  const modEl = select('.modified').first();
+  if (modEl.length > 0) {
+    const dt = normalizeMoodleDate(modEl.find('time[datetime]').first().attr('datetime') || cleanLabel(modEl.text()));
+    if (dt) return dt;
+  }
+
+  // Prefer explicit <time datetime> outside due/close countdowns.
+  const timeEls = select('time[datetime]').toArray();
+  for (const el of timeEls) {
+    const parentText = cleanLabel($(el).parent().text()).toLowerCase();
+    if (/\b(?:due|closes|cut-off|deadline)\b/.test(parentText)) continue;
+    const dt = normalizeMoodleDate($(el).attr('datetime'));
+    if (dt) return dt;
+  }
+
+  // Check Moodle 4.x .activity-dates for "Opened:" (creation/availability date).
+  const dateDivs = select('.activity-dates div').toArray();
+  for (const div of dateDivs) {
+    const text = cleanLabel($(div).text());
+    if (/^(?:opened|available|modified|uploaded|created)\s*:/i.test(text)) {
+      const dt = normalizeMoodleDate(text);
+      if (dt) return dt;
+    }
+  }
+
+  return normalizeMoodleDate(fallbackHttpLastModified);
+}
+
 /**
  * Pure DOM parser for Moodle 3.9–4.5 course pages.
  * Extracts course summary, sections, subsections, section summaries, labels, and modules.
@@ -303,6 +372,7 @@ export function parseCourseDom(
   courseSummaryHtml: string;
   sections: CourseSectionNode[];
   modules: DiscoveredModule[];
+  moduleDates: Map<string, string>;
   sectionSummaries: Map<string, string>;
   sectionSummariesByNumber: Map<number, string>;
   inlineFolders: Map<string, string>;
@@ -315,6 +385,7 @@ export function parseCourseDom(
     orderIndex: number;
     title: string;
     html: string;
+    moodleDate?: string;
   }>;
 } {
   const naming = resolveNamingSettings(rawNaming);
@@ -330,6 +401,7 @@ export function parseCourseDom(
 
   const sections: CourseSectionNode[] = [];
   const modules: DiscoveredModule[] = [];
+  const moduleDates = new Map<string, string>();
   const sectionSummaries = new Map<string, string>();
   const sectionSummariesByNumber = new Map<number, string>();
   const inlineFolders = new Map<string, string>();
@@ -342,6 +414,7 @@ export function parseCourseDom(
     orderIndex: number;
     title: string;
     html: string;
+    moodleDate?: string;
   }> = [];
   const seenModules = new Set<string>();
   const subsectionCounters = new Map<string, number>();
@@ -431,6 +504,7 @@ export function parseCourseDom(
         const labelHtml = contentEl.html() || '';
         if (!labelHtml.trim()) return;
         const snippet = buildCleanLabelTitle(labelHtml, `Note ${itemCounter}`);
+        const labelDate = extractActivityDomDate($, act);
         labels.push({
           id: actId,
           sectionId,
@@ -440,6 +514,7 @@ export function parseCourseDom(
           orderIndex: itemCounter,
           title: snippet,
           html: labelHtml,
+          moodleDate: labelDate,
         });
         return;
       }
@@ -480,6 +555,9 @@ export function parseCourseDom(
       }
       if (!name) name = cleanLabel(anchor.text() || modMatch[1]);
 
+      const actDate = extractActivityDomDate($, act);
+      if (actDate) moduleDates.set(modId, actDate);
+
       modules.push({
         id: modId,
         name,
@@ -491,11 +569,22 @@ export function parseCourseDom(
         sectionTitle,
         subsectionTitle,
         orderIndex: itemCounter,
+        moodleDate: actDate,
       });
     });
   });
 
-  return { courseTitle, courseSummaryHtml, sections, modules, sectionSummaries, sectionSummariesByNumber, inlineFolders, labels };
+  return {
+    courseTitle,
+    courseSummaryHtml,
+    sections,
+    modules,
+    moduleDates,
+    sectionSummaries,
+    sectionSummariesByNumber,
+    inlineFolders,
+    labels,
+  };
 }
 
 function safeAbsoluteUrl(raw: string, baseUrl: string): string | undefined {
@@ -724,7 +813,10 @@ export async function scanCourse(
           viewUrl: s.viewUrl ?? `${client.baseUrl}/course/view.php?id=${course.id}#section-${s.number}`,
         };
       });
-      modules = ajaxResult.modules;
+      modules = ajaxResult.modules.map((m) => {
+        const domDate = domData.moduleDates.get(m.id);
+        return domDate && !m.moodleDate ? { ...m, moodleDate: domDate } : m;
+      });
     } else {
       client.logger.warn('scan', 'course.ajax-empty', { courseId: course.id, fallback: 'dom' });
     }
@@ -870,7 +962,7 @@ export async function scanCourse(
       if (!rawMd) continue;
       const labelMoodleUrl =
         secNode?.viewUrl ?? `${client.baseUrl}/course/view.php?id=${course.id}#module-${label.id}`;
-      const md = withMoodleSourceLink(rawMd, labelMoodleUrl, 'Open Section on Moodle');
+      const md = withMoodleSourceLink(rawMd, labelMoodleUrl, 'Open Section on Moodle', label.moodleDate);
       const fname = formatLayeredFileName(
         {
           courseName: resolvedCourse.fullname,
@@ -902,6 +994,7 @@ export async function scanCourse(
         content: md,
         contentHash: sha1(normalizeMoodleHtmlForHash(md)),
         sizeBytes: Buffer.byteLength(md, 'utf8'),
+        moodleDate: label.moodleDate,
       });
       pushDescriptionLinks(
         label.html,
@@ -941,10 +1034,15 @@ export async function scanCourse(
         (entry.key === exactKey || entry.key.startsWith(prefixKey) || entry.key === introKey),
     );
     if (matched.length === 0) return null;
-    // Verify every archived file still exists on disk; if any is missing, re-fetch the module cleanly.
+    // Verify every archived file still exists on disk (or its canonical copy when deduplicated);
+    // if any is missing, re-fetch the module cleanly.
     for (const entry of matched) {
+      const checkRel =
+        cleanup.dedupeFiles && entry.duplicateOf
+          ? entry.duplicateOf
+          : joinRelativePath([courseFolder, entry.localPath]);
       try {
-        await fs.access(toFsPath(options.outDir, joinRelativePath([courseFolder, entry.localPath]), useLongPaths));
+        await fs.access(toFsPath(options.outDir, checkRel, useLongPaths));
       } catch {
         return null;
       }
@@ -1003,6 +1101,7 @@ export async function scanCourse(
         url: entry.sourceUrl,
         contentHash: entry.contentHash,
         sizeBytes: entry.sizeBytes,
+        moodleDate: entry.moodleDate ?? normalizeMoodleDate(entry.lastModified) ?? mod.moodleDate,
       };
     });
   };
@@ -1069,6 +1168,7 @@ export async function scanCourse(
         title: mod.name,
         relativePath: joinRelativePath([...mod.sectionPath, previewName]),
         url: mod.url,
+        moodleDate: mod.moodleDate,
         filenameFromResponse: true,
       });
       continue;
@@ -1094,6 +1194,7 @@ export async function scanCourse(
           title: mod.name,
           relativePath: joinRelativePath([...mod.sectionPath, folderName]),
           url: mod.url,
+          moodleDate: mod.moodleDate,
         });
       }
       continue;
@@ -1249,8 +1350,8 @@ export async function scanCourse(
 
 function normalizeTextForLabelCompare(markdown: string): string {
   const withoutHeader = markdown
-    .replace(/^\[Open [^\]]+\]\(https?:\/\/[^)]+\)\s*\n+---\s*\n+/im, '')
-    .replace(/^#\s+[^\n]+\n+\[Open [^\]]+\]\(https?:\/\/[^)]+\)\s*\n+---\s*\n+/im, '')
+    .replace(/^\[Open [^\]]+\]\(https?:\/\/[^)]+\)(?:\s*·\s*\*[^*\n]+\*)?\s*\n+---\s*\n+/im, '')
+    .replace(/^#\s+[^\n]+\n+\[Open [^\]]+\]\(https?:\/\/[^)]+\)(?:\s*·\s*\*[^*\n]+\*)?\s*\n+---\s*\n+/im, '')
     .replace(/^\*By [^\n]+\*\s*$/gim, '');
   return withoutHeader
     .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1')
@@ -1397,9 +1498,11 @@ export function parseFolderHtml(
   mod: DiscoveredModule,
   naming: NamingSettings,
   cleanup?: Partial<CleanupSettings>,
+  fallbackHttpLastModified?: string,
 ): ArchiveItem[] {
   const $ = cheerio.load(html);
   const folderName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
+  const pageDate = extractMoodlePageDate($, fallbackHttpLastModified) ?? mod.moodleDate;
   const links =
     $('.foldertree').first().length > 0
       ? $('.foldertree').first().find('a[href*="/pluginfile.php/"]')
@@ -1428,6 +1531,10 @@ export function parseFolderHtml(
     const subDirs = rawParts.slice(0, -1).map((d) => sanitizeSegment(d, { fallback: 'sub' }));
     const origName = rawParts[rawParts.length - 1] ?? 'file';
     const labelText = cleanLabel($(el).text()) || origName;
+    const rowDate = normalizeMoodleDate(
+      $(el).closest('li, tr, .fp-filename-icon').find('time[datetime]').first().attr('datetime') ||
+        cleanLabel($(el).closest('li, tr').find('.fp-date, .fp-modified').first().text()),
+    );
     const finalName = formatLayeredFileName(
       {
         courseName: course.fullname,
@@ -1458,6 +1565,7 @@ export function parseFolderHtml(
       title: labelText,
       relativePath: joinRelativePath([...mod.sectionPath, folderName, ...subDirs, finalName]),
       url: `${cleanUrl}?forcedownload=1`,
+      moodleDate: rowDate ?? pageDate,
     });
   });
 
@@ -1465,7 +1573,7 @@ export function parseFolderHtml(
   if (introHtml.trim()) {
     const rawMd = htmlToMarkdown(introHtml, baseUrl, mod.name);
     if (rawMd) {
-      const md = withMoodleSourceLink(rawMd, mod.url, 'Open Folder on Moodle');
+      const md = withMoodleSourceLink(rawMd, mod.url, 'Open Folder on Moodle', pageDate);
       found.set(`${mod.url}#intro`, {
         key: `course:${course.id}:folder-intro:${mod.id}`,
         courseId: course.id,
@@ -1482,6 +1590,7 @@ export function parseFolderHtml(
         content: md,
         contentHash: sha1(normalizeMoodleHtmlForHash(md)),
         sizeBytes: Buffer.byteLength(md, 'utf8'),
+        moodleDate: pageDate,
         isMetaFile: true,
       });
     }
@@ -1498,8 +1607,8 @@ async function expandFolder(
   cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
-  const { text } = await client.getText(mod.url!, signal);
-  return parseFolderHtml(text, client.baseUrl, client.origin, course, mod, naming, cleanup);
+  const { text, lastModified } = await client.getText(mod.url!, signal);
+  return parseFolderHtml(text, client.baseUrl, client.origin, course, mod, naming, cleanup, lastModified);
 }
 
 export interface ParsedAssignment {
@@ -1511,6 +1620,8 @@ export interface ParsedAssignment {
   submissionStatus: string;
   grade: string;
   deadlines: Array<{ label: string; value: string }>;
+  instructionsDate?: string;
+  feedbackDate?: string;
   attachments: Array<{ url: string; subfolder: string; rawPath: string; label: string }>;
 }
 
@@ -1575,6 +1686,7 @@ export function parseAssignmentHtml(
 
   // Extract grade and feedback rows from Moodle's feedback table.
   let grade = '';
+  let gradedOnText = '';
   const feedbackRows: Array<{ label: string; value: string; rawHtml?: string }> = [];
   $('.feedbacktable tr').each((_, tr) => {
     const label = cleanLabel($(tr).find('th, td').first().text());
@@ -1584,6 +1696,9 @@ export function parseAssignmentHtml(
     const lower = label.toLowerCase();
     if (lower === 'grade' || lower.startsWith('grade ')) {
       grade = val;
+    } else if (lower.includes('graded on')) {
+      gradedOnText = val;
+      feedbackRows.push({ label, value: val });
     } else if (lower.includes('feedback comments')) {
       feedbackRows.push({ label, value: val, rawHtml: cell.html() || '' });
     } else {
@@ -1671,6 +1786,12 @@ export function parseAssignmentHtml(
   const feedbackMd = fbParts.length > 1 ? `${fbParts.join('\n\n')}\n` : '';
   const feedbackHash = sha1(normalizeMoodleHtmlForHash(feedbackMd));
 
+  const openedEntry = deadlines.find((d) => /^(?:open|available)/i.test(d.label));
+  const instructionsDate =
+    extractMoodlePageDate($) ?? (openedEntry ? normalizeMoodleDate(openedEntry.value) : undefined);
+  const feedbackDate =
+    normalizeMoodleDate(gradedOnText) ?? normalizeMoodleDate(lastModifiedText) ?? instructionsDate;
+
   return {
     instructionsMd,
     instructionsHash,
@@ -1680,6 +1801,8 @@ export function parseAssignmentHtml(
     submissionStatus,
     grade,
     deadlines,
+    instructionsDate,
+    feedbackDate,
     attachments,
   };
 }
@@ -1692,10 +1815,12 @@ async function expandAssignment(
   cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
-  const { text } = await client.getText(mod.url!, signal);
+  const { text, lastModified } = await client.getText(mod.url!, signal);
   const parsed = parseAssignmentHtml(text, mod.name, client.baseUrl, client.origin);
   const assignName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const results: ArchiveItem[] = [];
+  const instrDate = parsed.instructionsDate ?? normalizeMoodleDate(lastModified) ?? mod.moodleDate;
+  const fbDate = parsed.feedbackDate ?? instrDate;
 
   const assessmentMeta = {
     submitted: parsed.submitted,
@@ -1705,7 +1830,7 @@ async function expandAssignment(
   };
 
   if (parsed.instructionsMd) {
-    const instrWithLink = withMoodleSourceLink(parsed.instructionsMd, mod.url, 'Open Assignment on Moodle');
+    const instrWithLink = withMoodleSourceLink(parsed.instructionsMd, mod.url, 'Open Assignment on Moodle', instrDate);
     results.push({
       key: `course:${course.id}:assign-instructions:${mod.id}`,
       courseId: course.id,
@@ -1722,13 +1847,14 @@ async function expandAssignment(
       content: instrWithLink,
       contentHash: sha1(normalizeMoodleHtmlForHash(instrWithLink)),
       sizeBytes: Buffer.byteLength(instrWithLink, 'utf8'),
+      moodleDate: instrDate,
       isMetaFile: true,
       assessmentMeta,
     });
   }
 
   if (parsed.feedbackMd) {
-    const fbWithLink = withMoodleSourceLink(parsed.feedbackMd, mod.url, 'Open Assignment on Moodle');
+    const fbWithLink = withMoodleSourceLink(parsed.feedbackMd, mod.url, 'Open Assignment on Moodle', fbDate);
     results.push({
       key: `course:${course.id}:assign-feedback:${mod.id}`,
       courseId: course.id,
@@ -1745,6 +1871,7 @@ async function expandAssignment(
       content: fbWithLink,
       contentHash: sha1(normalizeMoodleHtmlForHash(fbWithLink)),
       sizeBytes: Buffer.byteLength(fbWithLink, 'utf8'),
+      moodleDate: fbDate,
       isMetaFile: true,
       assessmentMeta,
     });
@@ -1784,6 +1911,7 @@ async function expandAssignment(
       title: labelText,
       relativePath: joinRelativePath([...mod.sectionPath, assignName, att.subfolder, ...subDirs, finalName]),
       url: att.url,
+      moodleDate: att.subfolder === 'Feedback' ? fbDate : instrDate,
     });
   });
 
@@ -1799,8 +1927,9 @@ async function expandPage(
   cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
-  const { text } = await client.getText(mod.url!, signal);
+  const { text, lastModified } = await client.getText(mod.url!, signal);
   const $ = cheerio.load(text);
+  const pageDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const main = $('#region-main [role="main"]').first().length > 0 ? $('#region-main [role="main"]').first() : $('#region-main');
   const innerHtml = main.html() || '';
   if (!innerHtml.trim()) return [];
@@ -1819,7 +1948,7 @@ async function expandPage(
     cleanup,
   );
   const rawMd = htmlToMarkdown(innerHtml, client.baseUrl, mod.name);
-  const md = withMoodleSourceLink(rawMd, mod.url, 'Open Page on Moodle');
+  const md = withMoodleSourceLink(rawMd, mod.url, 'Open Page on Moodle', pageDate);
   const hash = sha1(normalizeMoodleHtmlForHash(md));
   const out: ArchiveItem[] = [
     {
@@ -1838,6 +1967,7 @@ async function expandPage(
       content: md,
       contentHash: hash,
       sizeBytes: Buffer.byteLength(md, 'utf8'),
+      moodleDate: pageDate,
     },
   ];
 
@@ -1871,6 +2001,7 @@ async function expandPage(
       content: htmlDoc,
       contentHash: hash,
       sizeBytes: Buffer.byteLength(htmlDoc, 'utf8'),
+      moodleDate: pageDate,
     });
   }
 
@@ -1887,10 +2018,12 @@ async function expandLink(
   signal?: AbortSignal,
 ): Promise<ArchiveItem> {
   let targetUrl = mod.url!;
+  let linkDate: string | undefined = mod.moodleDate;
   try {
     const forceViewUrl = mod.url!.includes('?') ? `${mod.url!}&forceview=1` : `${mod.url!}?forceview=1`;
-    const { text } = await client.getText(forceViewUrl, signal);
+    const { text, lastModified } = await client.getText(forceViewUrl, signal);
     const $ = cheerio.load(text);
+    linkDate = extractMoodlePageDate($, lastModified) ?? linkDate;
     const candidate =
       $('.urlworkaround a[href]').first().attr('href') ||
       $('#region-main iframe[src]').first().attr('src') ||
@@ -1939,6 +2072,7 @@ async function expandLink(
     content: exported.content,
     contentHash: sha1(exported.content),
     sizeBytes: Buffer.byteLength(exported.content, 'utf8'),
+    moodleDate: linkDate,
   };
 }
 
@@ -1950,8 +2084,9 @@ async function expandQuiz(
   cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
-  const { text } = await client.getText(mod.url!, signal);
+  const { text, lastModified } = await client.getText(mod.url!, signal);
   const $ = cheerio.load(text);
+  const quizDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const main = $('#region-main [role="main"]').first().length > 0 ? $('#region-main [role="main"]').first() : $('#region-main');
   if (main.find('.quizreviewsummary, .quizattemptsummary').length === 0) {
     return [];
@@ -1992,6 +2127,7 @@ async function expandQuiz(
       content: overviewHtml,
       contentHash: sha1(normalizeMoodleHtmlForHash(overviewHtml)),
       sizeBytes: Buffer.byteLength(overviewHtml, 'utf8'),
+      moodleDate: quizDate,
       isMetaFile: true,
     },
   ];
@@ -2007,6 +2143,17 @@ async function expandQuiz(
           ? r$('#region-main [role="main"]').first()
           : r$('#region-main');
       if (content.find('.que, .quizreviewsummary').length === 0) continue;
+      let attemptDate: string | undefined;
+      content.find('.quizreviewsummary tr').each((_, tr) => {
+        const label = cleanLabel(r$(tr).find('th, td').first().text()).toLowerCase();
+        const val = cleanLabel(r$(tr).find('td').last().text());
+        if (!val) return;
+        if (label.includes('completed on') || (!attemptDate && label.includes('started on'))) {
+          const parsed = normalizeMoodleDate(val);
+          if (parsed) attemptDate = parsed;
+        }
+      });
+      attemptDate = attemptDate ?? extractMoodlePageDate(r$, reviewRes.lastModified) ?? quizDate;
       const attemptHtml = buildStandaloneHtml(
         `${mod.name} — Attempt ${i + 1}`,
         content.html() || '',
@@ -2029,6 +2176,7 @@ async function expandQuiz(
         content: attemptHtml,
         contentHash: sha1(normalizeMoodleHtmlForHash(attemptHtml)),
         sizeBytes: Buffer.byteLength(attemptHtml, 'utf8'),
+        moodleDate: attemptDate,
       });
     } catch {
       // Skip non-reviewable attempts cleanly.
@@ -2047,8 +2195,9 @@ async function expandBook(
   cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
-  const { text } = await client.getText(mod.url!, signal);
+  const { text, lastModified } = await client.getText(mod.url!, signal);
   const $ = cheerio.load(text);
+  const bookDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const bookName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const chapterLinks: Array<{ url: string; title: string }> = [];
   const seen = new Set<string>();
@@ -2068,8 +2217,9 @@ async function expandBook(
   const out: ArchiveItem[] = [];
   for (let i = 0; i < chapterLinks.length; i += 1) {
     const chapter = chapterLinks[i]!;
-    const chRes = i === 0 && chapter.url === mod.url ? { text } : await client.getText(chapter.url, signal);
+    const chRes = i === 0 && chapter.url === mod.url ? { text, lastModified } : await client.getText(chapter.url, signal);
     const c$ = cheerio.load(chRes.text);
+    const chDate = extractMoodlePageDate(c$, chRes.lastModified) ?? bookDate;
     const contentHtml = c$('.book_content, #region-main [role="main"]').first().html() || '';
     if (!contentHtml.trim()) continue;
     const chMdName = formatLayeredFileName(
@@ -2086,7 +2236,7 @@ async function expandBook(
       cleanup,
     );
     const rawMd = htmlToMarkdown(contentHtml, client.baseUrl, chapter.title);
-    const md = withMoodleSourceLink(rawMd, chapter.url, 'Open Chapter on Moodle');
+    const md = withMoodleSourceLink(rawMd, chapter.url, 'Open Chapter on Moodle', chDate);
     const hash = sha1(normalizeMoodleHtmlForHash(md));
 
     out.push({
@@ -2106,6 +2256,7 @@ async function expandBook(
       content: md,
       contentHash: hash,
       sizeBytes: Buffer.byteLength(md, 'utf8'),
+      moodleDate: chDate,
     });
 
     if (includeHtmlSnapshots) {
@@ -2132,6 +2283,7 @@ async function expandBook(
         content: htmlDoc,
         contentHash: hash,
         sizeBytes: Buffer.byteLength(htmlDoc, 'utf8'),
+        moodleDate: chDate,
       });
     }
   }
@@ -2148,12 +2300,13 @@ async function expandForum(
   cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
-  const { text } = await client.getText(mod.url!, signal);
+  const { text, lastModified } = await client.getText(mod.url!, signal);
   const $ = cheerio.load(text);
+  const forumDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const forumName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const out: ArchiveItem[] = [];
 
-  const discussions: Array<{ id: string; url: string; title: string }> = [];
+  const discussions: Array<{ id: string; url: string; title: string; listDate?: string }> = [];
   const seen = new Set<string>();
   $('a[href*="/mod/forum/discuss.php?d="]').each((_, el) => {
     const href = $(el).attr('href');
@@ -2163,7 +2316,9 @@ async function expandForum(
     if (!dId || seen.has(dId)) return;
     seen.add(dId);
     const title = cleanLabel($(el).text()) || `Discussion ${dId}`;
-    discussions.push({ id: dId, url: abs, title });
+    const row = $(el).closest('tr');
+    const rowTime = row.find('time[datetime]').last().attr('datetime') || row.find('td.lastpost time').first().attr('datetime');
+    discussions.push({ id: dId, url: abs, title, listDate: normalizeMoodleDate(rowTime) });
   });
 
   const introHtml = $('#intro, .activity-description').first().html() || '';
@@ -2179,7 +2334,7 @@ async function expandForum(
   if (introHtml.trim()) {
     const rawMd = htmlToMarkdown(introHtml, client.baseUrl, mod.name);
     if (rawMd) {
-      const md = withMoodleSourceLink(rawMd, mod.url, 'Open Forum on Moodle');
+      const md = withMoodleSourceLink(rawMd, mod.url, 'Open Forum on Moodle', forumDate);
       out.push({
         key: `course:${course.id}:forum-intro:${mod.id}`,
         courseId: course.id,
@@ -2196,6 +2351,7 @@ async function expandForum(
         content: md,
         contentHash: sha1(normalizeMoodleHtmlForHash(md)),
         sizeBytes: Buffer.byteLength(md, 'utf8'),
+        moodleDate: forumDate,
         isMetaFile: true,
       });
     }
@@ -2208,6 +2364,7 @@ async function expandForum(
       const discRes = await client.getText(disc.url, signal);
       const d$ = cheerio.load(discRes.text);
       const posts: string[] = [];
+      const postDates: string[] = [];
       const normTitle = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
       const discTitleNorm = normTitle(disc.title);
 
@@ -2215,6 +2372,11 @@ async function expandForum(
         const post = d$(postEl);
         const subject = cleanLabel(post.find('[data-region-content="forum-post-core-subject"], .subject').first().text());
         const author = cleanLabel(post.find('a[href*="/user/view.php"], .author').first().text());
+        const postTimeRaw =
+          post.find('header time[datetime], .author-info time[datetime], time[datetime]').first().attr('datetime') ||
+          cleanLabel(post.find('header time, .author-info time, time').first().text());
+        const postDate = normalizeMoodleDate(postTimeRaw);
+        if (postDate) postDates.push(postDate);
         const bodyEl = post.find('.post-content-container, .posting, [data-region-content="forum-post-core-body"]').first().clone();
         // Strip Moodle 4.x header/action chrome that can nest inside the post container.
         bodyEl.find('.header, .author-info, .post-actions, .commands').remove();
@@ -2235,14 +2397,28 @@ async function expandForum(
         if (!sameAsDiscTitle || postIdx > 0) {
           headerLines.push(`## ${subject || `Reply ${postIdx}`}`);
         }
+        const shortPostDate = formatMoodleDateShort(postDate);
         if (author && !bodyAlreadyHasAuthor) {
-          headerLines.push(`*By ${author}*`);
+          headerLines.push(shortPostDate ? `*By ${author} · ${shortPostDate}*` : `*By ${author}*`);
+        } else if (!author && shortPostDate) {
+          headerLines.push(`*${shortPostDate}*`);
         }
         posts.push(headerLines.length > 0 ? `${headerLines.join('\n')}\n\n${bodyMd}` : bodyMd);
       });
 
       if (posts.length === 0) continue;
-      const md = withMoodleSourceLink(`# ${disc.title}\n\n${posts.join('\n\n---\n\n')}\n`, disc.url, 'Open Discussion on Moodle');
+      // Pick the latest ISO post date (most recently edited/replied), falling back to listDate / HTTP Last-Modified.
+      const discDate =
+        postDates.sort((a, b) => a.localeCompare(b)).at(-1) ??
+        disc.listDate ??
+        extractMoodlePageDate(d$, discRes.lastModified) ??
+        forumDate;
+      const md = withMoodleSourceLink(
+        `# ${disc.title}\n\n${posts.join('\n\n---\n\n')}\n`,
+        disc.url,
+        'Open Discussion on Moodle',
+        discDate,
+      );
       const fname = formatLayeredFileName(
         {
           courseName: course.fullname,
@@ -2274,6 +2450,7 @@ async function expandForum(
         content: md,
         contentHash: hash,
         sizeBytes: Buffer.byteLength(md, 'utf8'),
+        moodleDate: discDate,
       });
 
       if (includeHtmlSnapshots) {
@@ -2295,6 +2472,7 @@ async function expandForum(
           content: htmlDoc,
           contentHash: hash,
           sizeBytes: Buffer.byteLength(htmlDoc, 'utf8'),
+          moodleDate: discDate,
         });
       }
     } catch {
@@ -2316,13 +2494,15 @@ async function expandLesson(
   const lessonName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const visited = new Set<string>();
   const pages: string[] = [];
+  let lessonDate: string | undefined = mod.moodleDate;
   let nextUrl: string | undefined = mod.url!;
 
   for (let step = 0; step < 25 && nextUrl; step += 1) {
     if (visited.has(nextUrl)) break;
     visited.add(nextUrl);
-    const { text } = await client.getText(nextUrl, signal);
+    const { text, lastModified } = await client.getText(nextUrl, signal);
     const $ = cheerio.load(text);
+    lessonDate = extractMoodlePageDate($, lastModified) ?? lessonDate;
     const box = $('.contents, #region-main .box.py-3, #region-main [role="main"]').first();
     const contentHtml = box.html() || '';
     if (contentHtml.trim()) {
@@ -2336,7 +2516,7 @@ async function expandLesson(
   }
 
   if (pages.length === 0) return [];
-  const fullMd = withMoodleSourceLink(`# ${mod.name}\n\n${pages.join('\n---\n\n')}\n`, mod.url, 'Open Lesson on Moodle');
+  const fullMd = withMoodleSourceLink(`# ${mod.name}\n\n${pages.join('\n---\n\n')}\n`, mod.url, 'Open Lesson on Moodle', lessonDate);
   return [
     {
       key: `course:${course.id}:lesson:${mod.id}:md`,
@@ -2355,6 +2535,7 @@ async function expandLesson(
       content: fullMd,
       contentHash: sha1(normalizeMoodleHtmlForHash(fullMd)),
       sizeBytes: Buffer.byteLength(fullMd, 'utf8'),
+      moodleDate: lessonDate,
       isMetaFile: true,
     },
   ];
@@ -2368,8 +2549,9 @@ async function expandWorkshop(
   cleanup: CleanupSettings,
   signal?: AbortSignal,
 ): Promise<ArchiveItem[]> {
-  const { text } = await client.getText(mod.url!, signal);
+  const { text, lastModified } = await client.getText(mod.url!, signal);
   const $ = cheerio.load(text);
+  const workshopDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const workshopName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const out: ArchiveItem[] = [];
 
@@ -2378,7 +2560,7 @@ async function expandWorkshop(
   if (mainHtml.trim()) {
     const rawMd = htmlToMarkdown(mainHtml, client.baseUrl, mod.name);
     if (rawMd) {
-      const md = withMoodleSourceLink(rawMd, mod.url, 'Open Workshop on Moodle');
+      const md = withMoodleSourceLink(rawMd, mod.url, 'Open Workshop on Moodle', workshopDate);
       out.push({
         key: `course:${course.id}:workshop:${mod.id}:md`,
         courseId: course.id,
@@ -2395,6 +2577,7 @@ async function expandWorkshop(
         content: md,
         contentHash: sha1(normalizeMoodleHtmlForHash(md)),
         sizeBytes: Buffer.byteLength(md, 'utf8'),
+        moodleDate: workshopDate,
         isMetaFile: true,
       });
     }
@@ -2447,6 +2630,7 @@ async function expandWorkshop(
       title: labelText,
       relativePath: joinRelativePath([...mod.sectionPath, workshopName, finalName]),
       url: `${cleanUrl}?forcedownload=1`,
+      moodleDate: workshopDate,
     });
   });
 

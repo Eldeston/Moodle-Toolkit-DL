@@ -7,6 +7,27 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.0.16] — 2026-12-23
+### Added
+- **Moodle creation/upload/modified dates across Index files, Markdown exports & metadata (`src/html.ts`, `src/scanner.ts`, `src/obsidian.ts`, `src/downloader.ts`, `src/manifest.ts`):**
+  - Added `normalizeMoodleDate()` and `formatMoodleDateShort()` supporting ISO 8601, HTTP `Last-Modified`, Moodle long dates (`Tuesday, 15 September 2026, 2:15 PM`), and Moodle short numeric dates (`Uploaded 14/09/26, 10:30`).
+  - Extracts Moodle dates with **0 extra HTTP requests** from `/course/view.php` (`.resourcelinkdetails`, `.activity-info`, `<time datetime>`), expanded activity pages (`.modified`, `<time datetime>`, `.activity-dates`, forum post timestamps, assignment `Opened` / `Graded on` / `Last modified`, quiz attempt timestamps), and HTTP `Last-Modified` headers.
+  - Attaches ` · *<Date>*` (e.g. ` · *14 Sep 2026*`) to every dated file in `<Section> Index.md`, adds ` · *Updated <Date>*` to the Moodle source header of all Markdown-converted files (`page`, `book`, `forum`, `assign`, `folder`/`forum` `Description.md`, `lesson`, `workshop`, `label`), and persists `moodleDate` in `.moodle-archiver-manifest.json` and per-course `_audit.json`.
+- **Recorded duplicate metadata in `_audit.json` (`CourseAuditFile.duplicates` & `suppressedLabels`):**
+  - Persists per-course `duplicates` groups (`kept`, `duplicates`, `sha1`, `action`) and `suppressedLabels` (from `dedupeSectionLabels`) in `_audit.json` during both live sync and offline `cleanExistingArchive()`.
+
+### Improved
+- **Zero-extra-download & request optimizations on re-sync (`src/scanner.ts`, `src/downloader.ts`, `src/cleanup.ts`):**
+  - **Dedupe-aware `skipKnownModules`:** `tryRehydrateKnownModule()` now verifies the canonical `duplicateOf` target on disk when `dedupeFiles` is enabled, avoiding unnecessary module re-fetches for folders/workshops whose duplicate files were intentionally deduplicated.
+  - **Zero-re-download date backfill:** Already-archived binary files automatically derive `moodleDate` from existing manifest/`_audit.json` `lastModified` or course-page DOM dates without re-downloading.
+  - **Same-URL local reuse / dedupe:** Multiple items in a course referencing the same normalized URL reuse or link the already-downloaded file locally with **0 extra HTTP GETs**.
+  - **Streaming SHA-1 & metadata preservation:** `streamDownloadWithRetry()` hashes binary downloads on the fly (zero extra disk reads) and `syncCourses()` preserves `fileSha1` and `moodleDate` across `skipped` and `migrated` audit entries.
+  - Updated `cleanExistingArchive()` index link rewriter to preserve ` · *<Date>*` suffixes alongside duplicate badges.
+- Added 3 offline tests → **43/43**.
+
+### Fixed
+- **ZIP streaming `MaxListenersExceededWarning` on `ServerResponse` (`src/zip.ts`):** `writeChunk()` now removes its `'drain'`, `'error'`, and `'close'` listeners once each backpressure wait settles (instead of leaving `'error'` listeners attached on every drain during large GUI ZIP exports).
+
 ## [1.0.15] — 2026-12-22
 ### Added
 - **Offline cleanup for existing local files (`src/cleanup.ts`, CLI `cleanup`, GUI `POST /api/archive/cleanup`):** Apply configured cleanup rules (`cleanMarkdownBody`, `cleanHeadingUnderscores`, `cleanGluedPrefixes`, `dedupeFiles`) directly to already-archived courses on disk with **0 Moodle HTTP requests** — including bottom-up glued-prefix folder/file renames, automatic `* Index.md` link rewriting, manifest/`_audit.json` updates, and a `--dry-run` / **Preview Local Cleanup** mode.

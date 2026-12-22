@@ -287,8 +287,26 @@ export interface CourseAuditEntry {
   duplicateOf?: string;
   etag?: string;
   lastModified?: string;
+  /** Moodle creation, upload, or last-modified date (ISO 8601 when parseable, else cleaned date string). */
+  moodleDate?: string;
   error?: string;
   updatedAt: string;
+}
+
+export interface CourseAuditDuplicateGroup {
+  /** Canonical POSIX relative path kept on disk. */
+  kept: string;
+  /** Duplicate POSIX relative paths detected (either linked/removed or marked read-only). */
+  duplicates: string[];
+  /** SHA-1 hash shared by the duplicate group when known. */
+  sha1?: string;
+  action: 'deduplicated' | 'marked';
+}
+
+export interface CourseAuditSuppressedLabel {
+  title: string;
+  sectionPath: string[];
+  duplicateOfForum: string;
 }
 
 export interface CourseAuditFile {
@@ -308,6 +326,10 @@ export interface CourseAuditFile {
     skipped: number;
     failed: number;
   };
+  /** Per-course duplicate file groups (recorded for both markDuplicates and dedupeFiles). */
+  duplicates?: CourseAuditDuplicateGroup[];
+  /** Same-section Labels suppressed as duplicates of Forum posts when dedupeSectionLabels is enabled. */
+  suppressedLabels?: CourseAuditSuppressedLabel[];
   items: Record<string, CourseAuditEntry>;
 }
 

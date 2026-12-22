@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Writable } from 'node:stream';
 import { test } from 'node:test';
 import {
   COURSE_AUDIT_FILENAME,
@@ -36,6 +37,7 @@ import {
   formatCompactDate,
   formatFolderSegment,
   formatLayeredFileName,
+  formatMoodleDateShort,
   formatZipFilename,
   htmlToMarkdown,
   inferExtensionFromContentType,
@@ -50,6 +52,7 @@ import {
   loadRequestHistory,
   loadSavedPreferences,
   loadSiteProbeCache,
+  normalizeMoodleDate,
   normalizeMoodleHtmlForHash,
   parseAjaxCourseState,
   parseAssignmentHtml,
@@ -67,6 +70,7 @@ import {
   saveSiteProbeCache,
   scanCourse,
   startGuiServer,
+  streamCleanZipArchive,
   syncCourses,
   toFsPath,
   trimAtWordBoundary,
@@ -2220,6 +2224,405 @@ test('server: POST /api/archive/cleanup runs offline and /api/naming/preview per
     assert.deepEqual(emptyPurge.coursesRemoved, []);
   } finally {
     await srv.close();
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('dates: normalizeMoodleDate, formatMoodleDateShort, withMoodleSourceLink, and parseCourseDom handle Moodle date formats', () => {
+  assert.equal(normalizeMoodleDate('2026-09-14T10:30:00+04:00'), '2026-09-14T06:30:00.000Z');
+  assert.equal(normalizeMoodleDate('Mon, 14 Sep 2026 10:30:00 GMT'), '2026-09-14T10:30:00.000Z');
+  assert.equal(normalizeMoodleDate('Last modified: Tuesday, 15 September 2026, 2:15 PM'), '2026-09-15T14:15:00.000Z');
+  assert.equal(normalizeMoodleDate('Uploaded 14/09/26, 10:30'), '2026-09-14T10:30:00.000Z');
+  assert.equal(normalizeMoodleDate('Never'), undefined);
+
+  assert.equal(formatMoodleDateShort('2026-09-14T10:30:00.000Z'), '14 Sep 2026');
+  assert.equal(formatMoodleDateShort('Uploaded 07/11/26, 09:00'), '7 Nov 2026');
+
+  const mdWithDate = withMoodleSourceLink(
+    '# Lecture Notes\n\nBody text\n',
+    'https://moodle.example/mod/page/view.php?id=10',
+    'Open Page on Moodle',
+    '2026-09-15T14:15:00.000Z',
+  );
+  assert.match(mdWithDate, /\[Open Page on Moodle\]\(https:\/\/moodle\.example\/mod\/page\/view\.php\?id=10\) · \*Updated 15 Sep 2026\*/);
+
+  const domHtml = `
+    <li class="section" data-sectionid="1" data-section="1">
+      <div class="course-section-header"><span class="sectionname">Week 1</span></div>
+      <ul class="section">
+        <li class="activity modtype_resource" data-id="101">
+          <a class="aalink" href="/mod/resource/view.php?id=101"><span class="instancename">Slides</span></a>
+          <span class="resourcelinkdetails">1.2 MB PDF document Uploaded 14/09/26, 10:30</span>
+        </li>
+      </ul>
+    </li>
+  `;
+  const dom = parseCourseDom(domHtml, 'https://moodle.example');
+  assert.equal(dom.modules.length, 1);
+  assert.equal(dom.modules[0]!.moodleDate, '2026-09-14T10:30:00.000Z');
+  assert.equal(dom.moduleDates.get('101'), '2026-09-14T10:30:00.000Z');
+});
+
+test('dates & re-sync: attaches Moodle dates to Markdown, Index files, and metadata with 0 extra downloads or GETs on re-sync', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-dates-resync-'));
+  const hits: Record<string, number> = {};
+  const pdfBytes = Buffer.from('%PDF-1.4\n%date-test-binary\n');
+
+  const mock = http.createServer((req, res) => {
+    const url = req.url ?? '/';
+    hits[url] = (hits[url] ?? 0) + 1;
+
+    if (url === '/course/view.php?id=77') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`
+        <html><body>
+          <script>M.cfg = {"sesskey":"dates123"};</script>
+          <h1>Dates Course</h1>
+          <li class="section" data-sectionid="10" data-section="1">
+            <div class="course-section-header"><span class="sectionname">Week 1</span></div>
+            <ul class="section">
+              <li class="activity modtype_resource" data-id="201">
+                <a class="aalink" href="/mod/resource/view.php?id=201"><span class="instancename">Week 1 Deck</span></a>
+                <span class="resourcelinkdetails">500 KB PDF document Uploaded 14/09/26, 10:30</span>
+              </li>
+              <li class="activity modtype_resource" data-id="202">
+                <a class="aalink" href="/mod/resource/view.php?id=202"><span class="instancename">Header Dated File</span></a>
+              </li>
+              <li class="activity modtype_page" data-id="203">
+                <a class="aalink" href="/mod/page/view.php?id=203"><span class="instancename">Reading Guide</span></a>
+              </li>
+              <li class="activity modtype_forum" data-id="204">
+                <a class="aalink" href="/mod/forum/view.php?id=204"><span class="instancename">Announcements</span></a>
+              </li>
+            </ul>
+          </li>
+        </body></html>
+      `);
+      return;
+    }
+
+    if (url.startsWith('/lib/ajax/service.php')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ error: true }]));
+      return;
+    }
+
+    if (url === '/mod/resource/view.php?id=201') {
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': 'attachment; filename="deck.pdf"',
+      });
+      res.end(pdfBytes);
+      return;
+    }
+
+    if (url === '/mod/resource/view.php?id=202') {
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': 'attachment; filename="handout.pdf"',
+        'Last-Modified': 'Sun, 20 Sep 2026 08:00:00 GMT',
+      });
+      res.end(Buffer.from('%PDF-1.4\n%handout-bytes-unique\n'));
+      return;
+    }
+
+    if (url === '/mod/page/view.php?id=203') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`
+        <html><body><div id="region-main"><div role="main">
+          <p>Read chapter 1 before class.</p>
+          <div class="modified">Last modified: Tuesday, 15 September 2026, 2:15 PM</div>
+        </div></div></body></html>
+      `);
+      return;
+    }
+
+    if (url === '/mod/forum/view.php?id=204') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`
+        <html><body><div id="region-main">
+          <table><tr><td><a href="/mod/forum/discuss.php?d=55">Welcome Post</a></td></tr></table>
+        </div></body></html>
+      `);
+      return;
+    }
+
+    if (url === '/mod/forum/discuss.php?d=55') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`
+        <html><body><div id="region-main">
+          <article class="forum-post-container">
+            <header>
+              <a href="/user/view.php?id=2">Prof Ada</a>
+              <time datetime="2026-09-18T11:00:00Z">Friday, 18 September 2026, 11:00 AM</time>
+            </header>
+            <div class="post-content-container"><p>Welcome to the course!</p></div>
+          </article>
+        </div></body></html>
+      `);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', resolve));
+  const addr = mock.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+
+  try {
+    const client = new MoodleClient({ baseUrl });
+    const course = { id: 77, fullname: 'Dates Course', viewUrl: `${baseUrl}/course/view.php?id=77` };
+
+    // First sync: downloads binary files & generates Markdown with Moodle dates.
+    const scan1 = await scanCourse(client, course, { expandActivities: true, outDir: tmpDir, skipKnownModules: true });
+    const res1 = await syncCourses(client, [scan1], { outDir: tmpDir });
+    assert.equal(res1.failed, 0);
+    assert.equal(res1.downloaded, 4);
+
+    // Check Markdown files contain Moodle dates.
+    const pageMd = await fs.readFile(path.join(tmpDir, 'Dates Course', '01 Week 1', 'Reading Guide.md'), 'utf8');
+    assert.match(pageMd, /\[Open Page on Moodle\]\([^)]+\) · \*Updated 15 Sep 2026\*/);
+
+    const forumMd = await fs.readFile(
+      path.join(tmpDir, 'Dates Course', '01 Week 1', '04 Announcements', 'Welcome Post.md'),
+      'utf8',
+    );
+    assert.match(forumMd, /\[Open Discussion on Moodle\]\([^)]+\) · \*Updated 18 Sep 2026\*/);
+    assert.match(forumMd, /\*By Prof Ada · 18 Sep 2026\*/);
+
+    // Check Section Index attaches Moodle dates for both binary & Markdown files.
+    const secIdx = await fs.readFile(path.join(tmpDir, 'Dates Course', '01 Week 1', '01 Week 1 Index.md'), 'utf8');
+    assert.match(secIdx, /\[Week 1 Deck\]\([^)]+\) · \*14 Sep 2026\*/);
+    assert.match(secIdx, /\[Header Dated File\]\([^)]+\) · \*20 Sep 2026\*/);
+    assert.match(secIdx, /\[Reading Guide\]\([^)]+\) · \*15 Sep 2026\*/);
+    assert.match(secIdx, /\[Announcements — Welcome Post\]\([^)]+\) · \*18 Sep 2026\*/);
+
+    // Check manifest & _audit.json store moodleDate & fileSha1.
+    const manifest1 = await loadManifest(tmpDir, baseUrl);
+    assert.equal(manifest1.entries['course:77:resource:201']?.moodleDate, '2026-09-14T10:30:00.000Z');
+    assert.equal(manifest1.entries['course:77:resource:202']?.moodleDate, '2026-09-20T08:00:00.000Z');
+    assert.equal(manifest1.entries['course:77:page:203:md']?.moodleDate, '2026-09-15T14:15:00.000Z');
+    assert.ok(manifest1.entries['course:77:resource:201']?.fileSha1);
+
+    const audit1 = await loadCourseAudit(tmpDir, 'Dates Course');
+    assert.equal(audit1?.items['course:77:resource:202']?.moodleDate, '2026-09-20T08:00:00.000Z');
+    assert.ok(audit1?.items['course:77:resource:202']?.fileSha1);
+
+    // Re-sync with skipKnownModules: must NOT re-download any files or re-fetch static page/resources!
+    const hitsBeforeResync = { ...hits };
+    const scan2 = await scanCourse(client, course, { expandActivities: true, outDir: tmpDir, skipKnownModules: true });
+    const res2 = await syncCourses(client, [scan2], { outDir: tmpDir });
+    assert.equal(res2.downloaded, 0);
+    assert.equal(res2.updated, 0);
+    assert.equal(res2.skipped, 4);
+    assert.equal(hits['/mod/resource/view.php?id=201'], hitsBeforeResync['/mod/resource/view.php?id=201']);
+    assert.equal(hits['/mod/resource/view.php?id=202'], hitsBeforeResync['/mod/resource/view.php?id=202']);
+    assert.equal(hits['/mod/page/view.php?id=203'], hitsBeforeResync['/mod/page/view.php?id=203']);
+
+    // Dates and fileSha1 remain preserved after re-sync.
+    const secIdx2 = await fs.readFile(path.join(tmpDir, 'Dates Course', '01 Week 1', '01 Week 1 Index.md'), 'utf8');
+    assert.match(secIdx2, /\[Header Dated File\]\([^)]+\) · \*20 Sep 2026\*/);
+    assert.match(secIdx2, /\[Reading Guide\]\([^)]+\) · \*15 Sep 2026\*/);
+    const audit2 = await loadCourseAudit(tmpDir, 'Dates Course');
+    assert.ok(audit2?.items['course:77:resource:202']?.fileSha1);
+    assert.equal(audit2?.items['course:77:resource:202']?.moodleDate, '2026-09-20T08:00:00.000Z');
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('dedupe & request optimization: skipKnownModules honors deduplicated folders, same-URL reuses local copy, and _audit.json records duplicates', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-dedupe-opt-'));
+  const hits: Record<string, number> = {};
+  const sharedPdf = Buffer.from('%PDF-1.4\n%identical-slides-content-for-dedupe\n');
+
+  const mock = http.createServer((req, res) => {
+    const url = req.url ?? '/';
+    hits[url] = (hits[url] ?? 0) + 1;
+
+    if (url === '/course/view.php?id=88') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`
+        <html><body>
+          <script>M.cfg = {"sesskey":"dedupe88"};</script>
+          <h1>Dedupe Course</h1>
+          <li class="section" data-sectionid="1" data-section="1">
+            <div class="course-section-header"><span class="sectionname">Week 1</span></div>
+            <ul class="section">
+              <li class="activity modtype_folder" data-id="301">
+                <a class="aalink" href="/mod/folder/view.php?id=301"><span class="instancename">Week 1 Folder</span></a>
+              </li>
+            </ul>
+          </li>
+          <li class="section" data-sectionid="2" data-section="2">
+            <div class="course-section-header"><span class="sectionname">Week 2</span></div>
+            <ul class="section">
+              <li class="activity modtype_folder" data-id="302">
+                <a class="aalink" href="/mod/folder/view.php?id=302"><span class="instancename">Week 2 Folder</span></a>
+              </li>
+              <li class="activity modtype_resource" data-id="303">
+                <a class="aalink" href="/mod/resource/view.php?id=303"><span class="instancename">Same URL Copy</span></a>
+              </li>
+            </ul>
+          </li>
+        </body></html>
+      `);
+      return;
+    }
+
+    if (url.startsWith('/lib/ajax/service.php')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify([{ error: true }]));
+      return;
+    }
+
+    if (url === '/mod/folder/view.php?id=301') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`
+        <html><body><div id="region-main"><div class="foldertree">
+          <a href="/pluginfile.php/10/mod_folder/content/0/Deck.pdf">Deck.pdf</a>
+        </div></div></body></html>
+      `);
+      return;
+    }
+
+    if (url === '/mod/folder/view.php?id=302') {
+      res.writeHead(200, { 'Content-Type': 'text/html' });
+      res.end(`
+        <html><body><div id="region-main"><div class="foldertree">
+          <a href="/pluginfile.php/11/mod_folder/content/0/Deck.pdf">Deck.pdf</a>
+        </div></div></body></html>
+      `);
+      return;
+    }
+
+    if (url.startsWith('/pluginfile.php/10/mod_folder/content/0/Deck.pdf') || url.startsWith('/pluginfile.php/11/mod_folder/content/0/Deck.pdf') || url === '/mod/resource/view.php?id=303') {
+      res.writeHead(200, {
+        'Content-Type': 'application/pdf',
+        'Content-Disposition': 'attachment; filename="Deck.pdf"',
+        'Last-Modified': 'Mon, 14 Sep 2026 10:30:00 GMT',
+      });
+      res.end(sharedPdf);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end('Not found');
+  });
+
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', resolve));
+  const addr = mock.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+
+  try {
+    const client = new MoodleClient({ baseUrl });
+    const course = { id: 88, fullname: 'Dedupe Course', viewUrl: `${baseUrl}/course/view.php?id=88` };
+
+    // Sync 1 with dedupeFiles ON: Week 2 folder copy & resource copy deduplicate onto Week 1.
+    const scan1 = await scanCourse(client, course, {
+      expandActivities: true,
+      outDir: tmpDir,
+      skipKnownModules: true,
+      cleanup: { dedupeFiles: true },
+    });
+    const res1 = await syncCourses(client, [scan1], { outDir: tmpDir, cleanup: { dedupeFiles: true } });
+    assert.equal(res1.failed, 0);
+    assert.equal(res1.deduplicated, 2);
+
+    // _audit.json records the deduplicated group + SHA-1.
+    const audit1 = await loadCourseAudit(tmpDir, 'Dedupe Course');
+    assert.ok(audit1?.duplicates && audit1.duplicates.length === 1);
+    assert.equal(audit1!.duplicates![0]!.kept, 'Dedupe Course/01 Week 1/01 Week 1 Folder/Deck.pdf');
+    assert.equal(audit1!.duplicates![0]!.duplicates.length, 2);
+    assert.ok(audit1!.duplicates![0]!.sha1);
+    assert.equal(audit1!.duplicates![0]!.action, 'deduplicated');
+
+    // Week 2 Index links to canonical file and preserves both date & linked badge.
+    const w2Idx = await fs.readFile(path.join(tmpDir, 'Dedupe Course', '02 Week 2', '02 Week 2 Index.md'), 'utf8');
+    assert.match(w2Idx, /· \*14 Sep 2026\* \*\(linked to 01 Week 1\)\*/);
+
+    // Sync 2 with skipKnownModules + dedupeFiles ON: Week 2 folder must NOT be re-fetched even though its duplicate PDF was deleted!
+    const hitsBefore = { ...hits };
+    const scan2 = await scanCourse(client, course, {
+      expandActivities: true,
+      outDir: tmpDir,
+      skipKnownModules: true,
+      cleanup: { dedupeFiles: true },
+    });
+    const res2 = await syncCourses(client, [scan2], { outDir: tmpDir, cleanup: { dedupeFiles: true } });
+    assert.equal(res2.downloaded, 0);
+    assert.equal(res2.skipped, 3);
+    assert.equal(hits['/mod/folder/view.php?id=301'], hitsBefore['/mod/folder/view.php?id=301']);
+    assert.equal(hits['/mod/folder/view.php?id=302'], hitsBefore['/mod/folder/view.php?id=302']);
+    assert.equal(hits['/mod/resource/view.php?id=303'], hitsBefore['/mod/resource/view.php?id=303']);
+
+    // Same-URL optimization test: a new item with the exact same URL as Week 1 Deck.pdf links locally with 0 GETs.
+    const extraScan: CourseScanResult = {
+      ...scan2,
+      items: [
+        ...scan2.items,
+        {
+          key: 'course:88:embed:sameurl',
+          courseId: 88,
+          courseName: 'Dedupe Course',
+          sectionPath: ['02 Week 2'],
+          moduleType: 'resource',
+          kind: 'file',
+          title: 'Embedded Same URL',
+          relativePath: '02 Week 2/Embedded/Deck.pdf',
+          url: `${baseUrl}/pluginfile.php/10/mod_folder/content/0/Deck.pdf?forcedownload=1`,
+        },
+      ],
+    };
+    const pluginHitsBefore = hits['/pluginfile.php/10/mod_folder/content/0/Deck.pdf?forcedownload=1'] ?? 0;
+    const res3 = await syncCourses(client, [extraScan], { outDir: tmpDir, cleanup: { dedupeFiles: true } });
+    assert.equal(res3.downloaded, 0);
+    assert.equal(
+      hits['/pluginfile.php/10/mod_folder/content/0/Deck.pdf?forcedownload=1'] ?? 0,
+      pluginHitsBefore,
+    );
+    const audit3 = await loadCourseAudit(tmpDir, 'Dedupe Course');
+    assert.equal(audit3?.items['course:88:embed:sameurl']?.duplicateOf, 'Dedupe Course/01 Week 1/01 Week 1 Folder/Deck.pdf');
+    assert.equal(audit3?.duplicates?.[0]?.duplicates.includes('Dedupe Course/02 Week 2/Embedded/Deck.pdf'), true);
+
+    // Offline cleanup preserves ` · *14 Sep 2026*` when rewriting duplicate index badges.
+    const offlineDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-offline-date-badge-'));
+    try {
+      await fs.mkdir(path.join(offlineDir, 'Course A', '01 Week 1'), { recursive: true });
+      await fs.mkdir(path.join(offlineDir, 'Course A', '02 Week 2'), { recursive: true });
+      await fs.writeFile(path.join(offlineDir, 'Course A', '01 Week 1', 'Slides.pdf'), sharedPdf);
+      await fs.writeFile(path.join(offlineDir, 'Course A', '02 Week 2', 'Slides.pdf'), sharedPdf);
+      await fs.writeFile(
+        path.join(offlineDir, 'Course A', '02 Week 2', '02 Week 2 Index.md'),
+        '# Week 2\n\n- [Slides](Slides.pdf) · *14 Sep 2026*\n',
+        'utf8',
+      );
+      await cleanExistingArchive(offlineDir, { cleanup: { dedupeFiles: true } });
+      const rewritten = await fs.readFile(path.join(offlineDir, 'Course A', '02 Week 2', '02 Week 2 Index.md'), 'utf8');
+      assert.match(rewritten, /\[Slides\]\(\.\.\/01%20Week%201\/Slides\.pdf\) · \*14 Sep 2026\* \*\(linked to 01 Week 1\)\*/);
+
+      // Verify ZIP streaming under heavy backpressure leaks 0 error/drain/close listeners.
+      let maxErrorListeners = 0;
+      const slowOut = new Writable({
+        highWaterMark: 16,
+        write(_chunk, _enc, cb) {
+          maxErrorListeners = Math.max(maxErrorListeners, slowOut.listenerCount('error'));
+          setImmediate(cb);
+        },
+      });
+      await streamCleanZipArchive(slowOut, { outDir: offlineDir });
+      assert.ok(maxErrorListeners <= 1, `Expected <= 1 error listener during backpressure, got ${maxErrorListeners}`);
+      assert.equal(slowOut.listenerCount('error'), 0);
+      assert.equal(slowOut.listenerCount('drain'), 0);
+      assert.equal(slowOut.listenerCount('close'), 0);
+    } finally {
+      await fs.rm(offlineDir, { recursive: true, force: true });
+    }
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });

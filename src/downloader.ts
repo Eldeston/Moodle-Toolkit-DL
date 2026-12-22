@@ -7,6 +7,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { detectAccessWarning, extractPageTitle, isLoginPageHtml, type MoodleClient } from './client.js';
+import { normalizeMoodleDate } from './html.js';
 import { describeError, redactUrl } from './logger.js';
 import {
   COURSE_AUDIT_FILENAME,
@@ -16,8 +17,10 @@ import {
   saveCourseAudit,
   saveManifest,
   upsertManifestEntry,
+  type CourseAuditDuplicateGroup,
   type CourseAuditEntry,
   type CourseAuditFile,
+  type CourseAuditSuppressedLabel,
 } from './manifest.js';
 import {
   LEGACY_COURSE_SUMMARY_FILENAME,
@@ -244,6 +247,18 @@ async function moveFileSafe(oldAbs: string, newAbs: string): Promise<void> {
     return;
   }
   await fs.rename(oldAbs, newAbs);
+}
+
+function normalizeUrlForReuse(rawUrl?: string): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.hash = '';
+    parsed.searchParams.delete('forcedownload');
+    return parsed.href;
+  } catch {
+    return null;
+  }
 }
 
 async function sha1File(absPath: string): Promise<string> {
@@ -480,6 +495,7 @@ export async function syncCourses(
           sizeBytes: entry.sizeBytes,
           etag: entry.etag,
           lastModified: entry.lastModified,
+          moodleDate: entry.moodleDate ?? normalizeMoodleDate(entry.lastModified),
           downloadedAt: entry.updatedAt,
         };
       }
@@ -568,6 +584,18 @@ export async function syncCourses(
   const activeCoursePaths = new Map<number, Set<string>>();
   for (const scan of scans) activeCoursePaths.set(scan.course.id, new Set());
 
+  // Track already-downloaded binary files per course by normalized URL so duplicate URLs
+  // across sections/summaries can be linked or copied locally with 0 extra HTTP GET requests.
+  const knownByUrl = new Map<string, ManifestEntry>();
+  for (const entry of Object.values(manifest.entries)) {
+    if (!syncedCourseIds.has(entry.courseId) || entry.duplicateOf || !entry.url) continue;
+    const norm = normalizeUrlForReuse(entry.url);
+    if (norm) {
+      const k = `${entry.courseId}|${norm}`;
+      if (!knownByUrl.has(k)) knownByUrl.set(k, entry);
+    }
+  }
+
   const progressCounts = () => ({
     newCount,
     updatedCount,
@@ -618,6 +646,11 @@ export async function syncCourses(
           : Boolean(existing.savedPath));
 
       if (unchanged && existing) {
+        const resolvedMoodleDate =
+          item.moodleDate ?? existing.moodleDate ?? normalizeMoodleDate(existing.lastModified);
+        if (resolvedMoodleDate && existing.moodleDate !== resolvedMoodleDate) {
+          existing.moodleDate = resolvedMoodleDate;
+        }
         // Handle previously deduplicated entries without redundant HTTP requests.
         if (existing.duplicateOf) {
           const canonAbs = toFsPath(options.outDir, existing.duplicateOf, useLongPaths);
@@ -651,6 +684,7 @@ export async function syncCourses(
                 duplicateOf: existing.duplicateOf,
                 etag: existing.etag,
                 lastModified: existing.lastModified,
+                moodleDate: resolvedMoodleDate,
                 updatedAt: new Date().toISOString(),
               });
               options.onProgress?.({
@@ -677,6 +711,7 @@ export async function syncCourses(
                 ...restEntry,
                 relativePath: targetRel,
                 savedPath: path.resolve(options.outDir, ...targetRel.split('/')),
+                moodleDate: resolvedMoodleDate,
               });
               const localRel = targetRel.startsWith(`${courseFolder}/`) ? targetRel.slice(courseFolder.length + 1) : targetRel;
               recordAudit({
@@ -693,6 +728,7 @@ export async function syncCourses(
                 fileSha1: existing.fileSha1,
                 etag: existing.etag,
                 lastModified: existing.lastModified,
+                moodleDate: resolvedMoodleDate,
                 updatedAt: new Date().toISOString(),
               });
               client.logger.info('sync', 'item.restored-from-canonical', {
@@ -751,8 +787,10 @@ export async function syncCourses(
               status: 'skipped',
               sizeBytes: existing.sizeBytes,
               contentHash: existing.contentHash,
+              fileSha1: existing.fileSha1,
               etag: existing.etag,
               lastModified: existing.lastModified,
+              moodleDate: resolvedMoodleDate,
               updatedAt: new Date().toISOString(),
             });
             options.onProgress?.({
@@ -778,6 +816,7 @@ export async function syncCourses(
               ...existing,
               relativePath: targetRel,
               savedPath: newSavedPath,
+              moodleDate: resolvedMoodleDate,
             });
             const localRel = targetRel.startsWith(`${courseFolder}/`) ? targetRel.slice(courseFolder.length + 1) : targetRel;
             recordAudit({
@@ -791,8 +830,10 @@ export async function syncCourses(
               status: 'skipped',
               sizeBytes: existing.sizeBytes,
               contentHash: existing.contentHash,
+              fileSha1: existing.fileSha1,
               etag: existing.etag,
               lastModified: existing.lastModified,
+              moodleDate: resolvedMoodleDate,
               updatedAt: new Date().toISOString(),
             });
             client.logger.info('sync', 'item.format-upgraded', {
@@ -866,6 +907,7 @@ export async function syncCourses(
             },
           );
 
+          const inlineMoodleDate = item.moodleDate ?? existing?.moodleDate;
           upsertManifestEntry(manifest, {
             key: item.key,
             courseId: item.courseId,
@@ -874,6 +916,7 @@ export async function syncCourses(
             url: item.url,
             contentHash: item.contentHash,
             sizeBytes: buffer.byteLength,
+            moodleDate: inlineMoodleDate,
             downloadedAt: new Date().toISOString(),
           });
           const localRel = relPath.startsWith(`${courseFolder}/`) ? relPath.slice(courseFolder.length + 1) : relPath;
@@ -887,6 +930,7 @@ export async function syncCourses(
             status: 'downloaded',
             sizeBytes: buffer.byteLength,
             contentHash: item.contentHash,
+            moodleDate: inlineMoodleDate,
             updatedAt: new Date().toISOString(),
           });
           downloaded += 1;
@@ -910,6 +954,134 @@ export async function syncCourses(
 
         if (!item.url) {
           throw new Error('Item has neither inline content nor a download URL.');
+        }
+
+        // Request optimization: if another item in the same course already downloaded the exact same
+        // normalized URL onto disk, reuse or link it locally with 0 extra HTTP GET requests.
+        const normUrl = normalizeUrlForReuse(item.url);
+        const urlDonor = normUrl && !options.force ? knownByUrl.get(`${item.courseId}|${normUrl}`) : undefined;
+        if (urlDonor && urlDonor.key !== item.key) {
+          const donorAbs = toFsPath(options.outDir, urlDonor.relativePath, useLongPaths);
+          const donorExists = await fs.access(donorAbs).then(() => true).catch(() => false);
+          if (donorExists) {
+            const donorExt = path.posix.extname(urlDonor.relativePath);
+            const donorMoodleDate =
+              item.moodleDate ?? urlDonor.moodleDate ?? normalizeMoodleDate(urlDonor.lastModified);
+            const donorSha1 = urlDonor.fileSha1 ?? (await sha1File(donorAbs).catch(() => undefined));
+            if (donorSha1 && !urlDonor.fileSha1) urlDonor.fileSha1 = donorSha1;
+
+            if (cleanup.dedupeFiles && item.kind === 'file' && !isCodeOrDataExtension(donorExt)) {
+              const targetRel = ensureUniqueRelativePath(desiredRel, usedPaths);
+              const localRel = targetRel.startsWith(`${courseFolder}/`) ? targetRel.slice(courseFolder.length + 1) : targetRel;
+              upsertManifestEntry(manifest, {
+                key: item.key,
+                courseId: item.courseId,
+                relativePath: targetRel,
+                savedPath: path.resolve(options.outDir, ...targetRel.split('/')),
+                originalFilename: urlDonor.originalFilename,
+                url: item.url,
+                fileSha1: donorSha1,
+                duplicateOf: urlDonor.relativePath,
+                sizeBytes: urlDonor.sizeBytes,
+                etag: urlDonor.etag,
+                lastModified: urlDonor.lastModified,
+                moodleDate: donorMoodleDate,
+                downloadedAt: new Date().toISOString(),
+              });
+              recordAudit({
+                key: item.key,
+                moduleType: item.moduleType,
+                kind: item.kind,
+                title: item.title,
+                sourceUrl: item.url,
+                localPath: localRel,
+                originalFilename: urlDonor.originalFilename,
+                status: 'skipped',
+                sizeBytes: urlDonor.sizeBytes,
+                fileSha1: donorSha1,
+                duplicateOf: urlDonor.relativePath,
+                etag: urlDonor.etag,
+                lastModified: urlDonor.lastModified,
+                moodleDate: donorMoodleDate,
+                updatedAt: new Date().toISOString(),
+              });
+              client.logger.info('sync', 'item.reused-same-url-deduped', {
+                title: item.title,
+                canonical: urlDonor.relativePath,
+              });
+              skipped += 1;
+              completed += 1;
+              options.onProgress?.({
+                phase: 'item-skip',
+                completed,
+                total: workQueue.length,
+                bytesWritten,
+                ...progressCounts(),
+                item,
+                savedPath: urlDonor.relativePath,
+                skipReason: 'unchanged',
+              });
+              continue;
+            }
+
+            // Copy locally from the donor file (0 HTTP requests).
+            const relPath = ensureUniqueRelativePath(desiredRel, usedPaths);
+            const absPath = toFsPath(options.outDir, relPath, useLongPaths);
+            await fs.mkdir(path.dirname(absPath), { recursive: true });
+            await fs.copyFile(donorAbs, absPath);
+            markActivePath(relPath);
+            const localRel = relPath.startsWith(`${courseFolder}/`) ? relPath.slice(courseFolder.length + 1) : relPath;
+            upsertManifestEntry(manifest, {
+              key: item.key,
+              courseId: item.courseId,
+              relativePath: relPath,
+              savedPath: path.resolve(options.outDir, ...relPath.split('/')),
+              originalFilename: urlDonor.originalFilename,
+              url: item.url,
+              fileSha1: donorSha1,
+              sizeBytes: urlDonor.sizeBytes,
+              etag: urlDonor.etag,
+              lastModified: urlDonor.lastModified,
+              moodleDate: donorMoodleDate,
+              downloadedAt: new Date().toISOString(),
+            });
+            recordAudit({
+              key: item.key,
+              moduleType: item.moduleType,
+              kind: item.kind,
+              title: item.title,
+              sourceUrl: item.url,
+              localPath: localRel,
+              originalFilename: urlDonor.originalFilename,
+              status: 'downloaded',
+              sizeBytes: urlDonor.sizeBytes,
+              fileSha1: donorSha1,
+              etag: urlDonor.etag,
+              lastModified: urlDonor.lastModified,
+              moodleDate: donorMoodleDate,
+              updatedAt: new Date().toISOString(),
+            });
+            client.logger.info('sync', 'item.reused-same-url-local', {
+              title: item.title,
+              from: urlDonor.relativePath,
+              to: relPath,
+            });
+            downloaded += 1;
+            newCount += 1;
+            bytesWritten += urlDonor.sizeBytes;
+            completed += 1;
+            options.onProgress?.({
+              phase: 'item-done',
+              completed,
+              total: workQueue.length,
+              bytesWritten,
+              ...progressCounts(),
+              item,
+              savedPath: relPath,
+              changeKind: 'new',
+            });
+            continue;
+          }
         }
 
         const streamed = await streamDownloadWithRetry(
@@ -950,19 +1122,28 @@ export async function syncCourses(
           },
         );
         const localRel = relPath.startsWith(`${courseFolder}/`) ? relPath.slice(courseFolder.length + 1) : relPath;
+        const resolvedMoodleDate =
+          item.moodleDate ?? normalizeMoodleDate(streamed.lastModified) ?? existing?.moodleDate;
 
-        upsertManifestEntry(manifest, {
+        const savedManifestEntry: ManifestEntry = {
           key: item.key,
           courseId: item.courseId,
           relativePath: relPath,
           savedPath: path.resolve(options.outDir, ...relPath.split('/')),
           originalFilename: streamed.originalFilename ?? existing?.originalFilename,
           url: item.url,
+          fileSha1: streamed.fileSha1,
           sizeBytes: streamed.sizeBytes,
           etag: streamed.etag ?? undefined,
           lastModified: streamed.lastModified ?? undefined,
+          moodleDate: resolvedMoodleDate,
           downloadedAt: new Date().toISOString(),
-        });
+        };
+        upsertManifestEntry(manifest, savedManifestEntry);
+        if (normUrl) {
+          const urlKey = `${item.courseId}|${normUrl}`;
+          if (!knownByUrl.has(urlKey)) knownByUrl.set(urlKey, savedManifestEntry);
+        }
         recordAudit({
           key: item.key,
           moduleType: item.moduleType,
@@ -973,8 +1154,10 @@ export async function syncCourses(
           originalFilename: streamed.originalFilename ?? existing?.originalFilename,
           status: 'downloaded',
           sizeBytes: streamed.sizeBytes,
+          fileSha1: streamed.fileSha1,
           etag: streamed.etag ?? undefined,
           lastModified: streamed.lastModified ?? undefined,
+          moodleDate: resolvedMoodleDate,
           updatedAt: new Date().toISOString(),
         });
 
@@ -1123,6 +1306,7 @@ export async function syncCourses(
       const courseFolder = sanitizeSegment(scan.course.fullname, { fallback: `course-${scan.course.id}` });
       const activeSet = activeCoursePaths.get(scan.course.id);
       const auditHolder = courseAudits.get(scan.course.id);
+      const courseAuditDuplicates: CourseAuditDuplicateGroup[] = [];
 
       // Rank sections deterministically: earliest top-level section number first, then appearance order.
       const sectionRank = new Map<string, number>();
@@ -1263,6 +1447,12 @@ export async function syncCourses(
             duplicates: dupRelPaths,
             action: dedupedAny ? 'deduplicated' : 'marked',
           });
+          courseAuditDuplicates.push({
+            kept: canonical.relPath,
+            duplicates: dupRelPaths,
+            sha1: hash,
+            action: dedupedAny ? 'deduplicated' : 'marked',
+          });
           client.logger.info('sync', 'sync.duplicate-kept', {
             course: scan.course.fullname,
             kept: canonical.relPath,
@@ -1273,39 +1463,84 @@ export async function syncCourses(
       }
 
       // Preserve index link, badge, and kept-file summary for items already deduplicated on a previous sync.
-      const prevGroupsByCanon = new Map<string, string[]>();
+      const prevGroupsByCanon = new Map<string, { dups: string[]; sha1?: string }>();
       for (const { item, entry } of alreadyDeduped) {
         if (!entry.duplicateOf) continue;
         actualPaths.set(item.key, entry.duplicateOf);
         duplicateNotes.set(item.key, `linked to ${labelForCanonical(entry.duplicateOf, item.sectionPath)}`);
-        const list = prevGroupsByCanon.get(entry.duplicateOf) ?? [];
-        list.push(entry.relativePath);
-        prevGroupsByCanon.set(entry.duplicateOf, list);
+        const rec = prevGroupsByCanon.get(entry.duplicateOf) ?? { dups: [], sha1: entry.fileSha1 };
+        rec.dups.push(entry.relativePath);
+        if (!rec.sha1 && entry.fileSha1) rec.sha1 = entry.fileSha1;
+        prevGroupsByCanon.set(entry.duplicateOf, rec);
       }
-      for (const [canon, dups] of prevGroupsByCanon.entries()) {
+      for (const [canon, rec] of prevGroupsByCanon.entries()) {
         const existingGrp = duplicateGroups.find((g) => g.kept === canon);
         if (existingGrp) {
-          for (const d of dups) if (!existingGrp.duplicates.includes(d)) existingGrp.duplicates.push(d);
+          for (const d of rec.dups) if (!existingGrp.duplicates.includes(d)) existingGrp.duplicates.push(d);
         } else {
           duplicateGroups.push({
             courseName: scan.course.fullname,
             kept: canon,
-            duplicates: dups,
+            duplicates: rec.dups,
             action: 'deduplicated',
           });
           client.logger.info('sync', 'sync.duplicate-kept', {
             course: scan.course.fullname,
             kept: canon,
-            duplicates: dups,
+            duplicates: rec.dups,
+            action: 'deduplicated',
+          });
+        }
+        const existingAuditGrp = courseAuditDuplicates.find((g) => g.kept === canon);
+        if (existingAuditGrp) {
+          for (const d of rec.dups) if (!existingAuditGrp.duplicates.includes(d)) existingAuditGrp.duplicates.push(d);
+          if (!existingAuditGrp.sha1 && rec.sha1) existingAuditGrp.sha1 = rec.sha1;
+        } else {
+          courseAuditDuplicates.push({
+            kept: canon,
+            duplicates: rec.dups,
+            sha1: rec.sha1,
             action: 'deduplicated',
           });
         }
       }
+      if (auditHolder) {
+        auditHolder.file.duplicates = courseAuditDuplicates.length > 0 ? courseAuditDuplicates : undefined;
+      }
+    }
+  }
+
+  // Record same-section suppressed duplicate Labels in per-course _audit.json metadata.
+  for (const scan of scans) {
+    const auditHolder = courseAudits.get(scan.course.id);
+    if (!auditHolder) continue;
+    const suppressedLabels: CourseAuditSuppressedLabel[] = [];
+    for (const form of scan.notedForms ?? []) {
+      if (form.moduleType !== 'label' || !form.note) continue;
+      const m = form.note.match(/^duplicate of forum post "(.+)"$/);
+      if (m?.[1]) {
+        suppressedLabels.push({
+          title: form.title,
+          sectionPath: form.sectionPath,
+          duplicateOfForum: m[1],
+        });
+      }
+    }
+    auditHolder.file.suppressedLabels = suppressedLabels.length > 0 ? suppressedLabels : undefined;
+  }
+
+  // Collect per-item Moodle creation/upload/modified dates from scans + manifest (0 extra HTTP requests).
+  const itemDates = new Map<string, string>();
+  for (const scan of scans) {
+    for (const item of scan.items) {
+      const entry = manifest.entries[item.key];
+      const dt = item.moodleDate ?? entry?.moodleDate ?? normalizeMoodleDate(entry?.lastModified);
+      if (dt) itemDates.set(item.key, dt);
     }
   }
 
   // Generate Obsidian-ready standard GFM <Folder> Index.md files at root, course, section & subsection levels.
-  const indexes = buildObsidianIndexes(scans, client.baseUrl, actualPaths, { cleanup, duplicateNotes });
+  const indexes = buildObsidianIndexes(scans, client.baseUrl, actualPaths, { cleanup, duplicateNotes, itemDates });
   await writeObsidianIndexes(options.outDir, indexes, useLongPaths);
 
   // Add newly written index paths + untouched manifest paths for each synced course to activeCoursePaths before purging.
@@ -1409,6 +1644,7 @@ async function streamDownloadWithRetry(
   relPath: string;
   originalFilename?: string;
   sizeBytes: number;
+  fileSha1: string;
   etag: string | null;
   lastModified: string | null;
 }> {
@@ -1560,38 +1796,36 @@ async function streamDownloadWithRetry(
       partPath = `${absPath}.part`;
       await fs.mkdir(path.dirname(absPath), { recursive: true });
 
+      const hash = crypto.createHash('sha1');
       if (preReadBody !== null) {
+        hash.update(preReadBody);
         await fs.writeFile(partPath, preReadBody);
       } else if (response.body) {
         const src = Readable.fromWeb(response.body as unknown as WebReadableStream);
         const dest = createWriteStream(partPath);
-        if (maxFileSizeBytes > 0) {
-          let seenBytes = 0;
-          const limiter = new Transform({
-            transform(chunk: Buffer, _enc, cb) {
-              seenBytes += chunk.byteLength;
-              if (seenBytes > maxFileSizeBytes) {
-                cb(new FileSizeLimitError(seenBytes, maxFileSizeBytes));
-                return;
-              }
-              cb(null, chunk);
-            },
-          });
-          if (signal) {
-            await pipeline(src, limiter, dest, { signal });
-          } else {
-            await pipeline(src, limiter, dest);
-          }
-        } else if (signal) {
-          await pipeline(src, dest, { signal });
+        let seenBytes = 0;
+        const hashAndLimit = new Transform({
+          transform(chunk: Buffer, _enc, cb) {
+            seenBytes += chunk.byteLength;
+            if (maxFileSizeBytes > 0 && seenBytes > maxFileSizeBytes) {
+              cb(new FileSizeLimitError(seenBytes, maxFileSizeBytes));
+              return;
+            }
+            hash.update(chunk);
+            cb(null, chunk);
+          },
+        });
+        if (signal) {
+          await pipeline(src, hashAndLimit, dest, { signal });
         } else {
-          await pipeline(src, dest);
+          await pipeline(src, hashAndLimit, dest);
         }
       } else {
         const buf = Buffer.from(await response.arrayBuffer());
         if (maxFileSizeBytes > 0 && buf.byteLength > maxFileSizeBytes) {
           throw new FileSizeLimitError(buf.byteLength, maxFileSizeBytes);
         }
+        hash.update(buf);
         await fs.writeFile(partPath, buf);
       }
 
@@ -1603,6 +1837,7 @@ async function streamDownloadWithRetry(
         relPath,
         originalFilename: detectedOriginalName,
         sizeBytes: stat.size,
+        fileSha1: hash.digest('hex'),
         etag: response.headers.get('etag'),
         lastModified: response.headers.get('last-modified'),
       };

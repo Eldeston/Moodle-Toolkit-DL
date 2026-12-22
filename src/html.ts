@@ -263,14 +263,168 @@ export function htmlToMarkdown(
   return rendered;
 }
 
+const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+const MONTH_NAME_TO_INDEX: Record<string, number> = {
+  jan: 0, january: 0,
+  feb: 1, february: 1,
+  mar: 2, march: 2,
+  apr: 3, april: 3,
+  may: 4,
+  jun: 5, june: 5,
+  jul: 6, july: 6,
+  aug: 7, august: 7,
+  sep: 8, sept: 8, september: 8,
+  oct: 9, october: 9,
+  nov: 10, november: 10,
+  dec: 11, december: 11,
+};
+
+function parse12Or24Hour(hourStr?: string, minStr?: string, ampm?: string): { hour: number; min: number } {
+  let hour = hourStr ? Number(hourStr) : 0;
+  const min = minStr ? Number(minStr) : 0;
+  if (ampm) {
+    const upper = ampm.toUpperCase();
+    if (upper === 'PM' && hour < 12) hour += 12;
+    else if (upper === 'AM' && hour === 12) hour = 0;
+  }
+  return {
+    hour: Number.isFinite(hour) && hour >= 0 && hour <= 23 ? hour : 0,
+    min: Number.isFinite(min) && min >= 0 && min <= 59 ? min : 0,
+  };
+}
+
 /**
- * Insert a direct Moodle source reference link cleanly beneath the top heading
- * (or at the very top if there is no `# Heading`) so every exported Markdown file links back to Moodle.
+ * Normalize a Moodle or HTTP date string (ISO 8601, RFC 7231 Last-Modified, Moodle long dates
+ * like "Tuesday, 14 September 2026, 10:30 AM", or Moodle short numeric dates like
+ * "Uploaded 14/09/26, 10:30") into a stable ISO 8601 UTC string when parseable.
  */
-export function withMoodleSourceLink(markdown: string, moodleUrl?: string, label = 'Open on Moodle'): string {
+export function normalizeMoodleDate(raw?: string | null): string | undefined {
+  if (!raw) return undefined;
+  let s = raw
+    .replace(/\u00A0/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!s) return undefined;
+
+  // Strip common Moodle date prefixes.
+  s = s
+    .replace(/^(?:last\s+modified|modified|uploaded|updated|created|opened|graded\s+on|completed\s+on|started\s+on|posted)\s*:?\s*/i, '')
+    .trim();
+  if (!s || /^(?:-|—|none|never|n\/a|unknown)$/i.test(s)) return undefined;
+
+  // 1. Date-only ISO "YYYY-MM-DD"
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) {
+    const ms = Date.parse(`${s}T00:00:00.000Z`);
+    return Number.isFinite(ms) ? s : undefined;
+  }
+
+  // 2. Full ISO 8601 with time/timezone (e.g. "2026-09-14T10:30:00+04:00")
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/.test(s)) {
+    const ms = Date.parse(s);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+
+  // 3. RFC 7231 / HTTP Last-Modified (e.g. "Mon, 14 Sep 2026 10:30:00 GMT")
+  if (/^[A-Za-z]{3},\s+\d{1,2}\s+[A-Za-z]{3}\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT$/i.test(s)) {
+    const ms = Date.parse(s);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  }
+
+  // 4. Moodle short numeric date: "14/09/26, 10:30" or "14/09/2026 10:30 AM" (Moodle %d/%m/%y)
+  const shortNumMatch = s.match(
+    /^(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?:[,\s]+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?)?$/i,
+  );
+  if (shortNumMatch) {
+    const d = Number(shortNumMatch[1]);
+    const m = Number(shortNumMatch[2]);
+    let y = Number(shortNumMatch[3]);
+    if (y < 100) y += y > 70 ? 1900 : 2000;
+    if (d >= 1 && d <= 31 && m >= 1 && m <= 12 && y >= 1970 && y <= 2100) {
+      if (shortNumMatch[4]) {
+        const { hour, min } = parse12Or24Hour(shortNumMatch[4], shortNumMatch[5], shortNumMatch[6]);
+        return new Date(Date.UTC(y, m - 1, d, hour, min, 0)).toISOString();
+      }
+      return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  // 5. Moodle human long/medium date: "[Weekday,] 14 September 2026[, 10:30 AM]" or "September 14, 2026"
+  const noWeekday = s.replace(/^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+/i, '');
+  const dmyMatch = noWeekday.match(
+    /^(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?)?$/i,
+  );
+  if (dmyMatch) {
+    const d = Number(dmyMatch[1]);
+    const mIdx = MONTH_NAME_TO_INDEX[dmyMatch[2]!.toLowerCase()];
+    const y = Number(dmyMatch[3]);
+    if (mIdx !== undefined && d >= 1 && d <= 31 && y >= 1970 && y <= 2100) {
+      if (dmyMatch[4]) {
+        const { hour, min } = parse12Or24Hour(dmyMatch[4], dmyMatch[5], dmyMatch[6]);
+        return new Date(Date.UTC(y, mIdx, d, hour, min, 0)).toISOString();
+      }
+      return `${y}-${String(mIdx + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+  const mdyMatch = noWeekday.match(
+    /^([A-Za-z]+)\s+(\d{1,2}),?\s+(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?:\s*(AM|PM))?)?$/i,
+  );
+  if (mdyMatch) {
+    const mIdx = MONTH_NAME_TO_INDEX[mdyMatch[1]!.toLowerCase()];
+    const d = Number(mdyMatch[2]);
+    const y = Number(mdyMatch[3]);
+    if (mIdx !== undefined && d >= 1 && d <= 31 && y >= 1970 && y <= 2100) {
+      if (mdyMatch[4]) {
+        const { hour, min } = parse12Or24Hour(mdyMatch[4], mdyMatch[5], mdyMatch[6]);
+        return new Date(Date.UTC(y, mIdx, d, hour, min, 0)).toISOString();
+      }
+      return `${y}-${String(mIdx + 1).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+    }
+  }
+
+  // 6. Generic fallback via Date.parse if it contains a 4-digit year.
+  if (/\b(?:19|20)\d{2}\b/.test(noWeekday)) {
+    const ms = Date.parse(noWeekday);
+    if (Number.isFinite(ms)) return new Date(ms).toISOString();
+    return noWeekday;
+  }
+
+  return undefined;
+}
+
+/**
+ * Format a normalized or raw Moodle date into a short, unambiguous display label (e.g. "14 Sep 2026").
+ */
+export function formatMoodleDateShort(raw?: string | null): string | undefined {
+  const normalized = normalizeMoodleDate(raw);
+  if (!normalized) return undefined;
+  const isoDay = normalized.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (isoDay) {
+    const year = Number(isoDay[1]);
+    const month = Number(isoDay[2]) - 1;
+    const day = Number(isoDay[3]);
+    const monthLabel = SHORT_MONTHS[month];
+    if (monthLabel && day >= 1 && day <= 31) {
+      return `${day} ${monthLabel} ${year}`;
+    }
+  }
+  return normalized;
+}
+
+/**
+ * Insert a direct Moodle source reference link (and optional Moodle creation/upload/modified date)
+ * cleanly beneath the top heading (or at the very top if there is no `# Heading`) so every exported
+ * Markdown file links back to Moodle.
+ */
+export function withMoodleSourceLink(
+  markdown: string,
+  moodleUrl?: string,
+  label = 'Open on Moodle',
+  moodleDate?: string,
+): string {
   const trimmed = markdown.trim();
   if (!trimmed || !moodleUrl) return markdown;
-  const linkLine = `[${label}](${moodleUrl})`;
+  const shortDate = formatMoodleDateShort(moodleDate);
+  const linkLine = shortDate ? `[${label}](${moodleUrl}) · *Updated ${shortDate}*` : `[${label}](${moodleUrl})`;
   if (trimmed.slice(0, 400).includes(moodleUrl)) return `${trimmed}\n`;
   const lines = trimmed.split('\n');
   if (lines[0]?.startsWith('# ')) {

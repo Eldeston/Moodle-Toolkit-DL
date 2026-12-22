@@ -274,9 +274,13 @@ export class MoodleClient {
     throw new Error(`Too many redirects while requesting ${inputUrl}`);
   }
 
-  async getText(url: string, signal?: AbortSignal): Promise<{ text: string; finalUrl: string; status: number }> {
+  async getText(
+    url: string,
+    signal?: AbortSignal,
+  ): Promise<{ text: string; finalUrl: string; status: number; lastModified?: string }> {
     const { response, finalUrl } = await this.request(url, { method: 'GET' }, { signal });
     const text = await response.text();
+    const lastModified = response.headers.get('last-modified') ?? undefined;
     const detectedSesskey = extractSesskey(text);
     if (detectedSesskey && new URL(finalUrl).origin === this.origin) {
       this.cachedSesskey = detectedSesskey;
@@ -294,7 +298,7 @@ export class MoodleClient {
       sesskeyFound: Boolean(detectedSesskey),
       bodyClasses: isHtml ? text.match(/<body[^>]*class="([^"]{0,400})"/i)?.[1] : undefined,
     });
-    return { text, finalUrl, status: response.status };
+    return { text, finalUrl, status: response.status, lastModified };
   }
 
   /**

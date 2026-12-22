@@ -60,14 +60,14 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
   - On Windows PowerShell 5.1, prefer short scratch `.py` scripts over complex quoted `python -c "..."` one-liners.
 
 ## Versioning Policy
-- Current release: **`v1.0.15`** (see [CHANGELOG.md](CHANGELOG.md)).
+- Current release: **`v1.0.16`** (see [CHANGELOG.md](CHANGELOG.md)).
 - Bump **minor** (`v1.x.0`, e.g., `v1.1.0`) when adding support for a newly discovered Moodle version.
 - Bump **patch** (`v1.0.x`, e.g., `v1.0.1`) for new features, improvements, or bug fixes.
 
 ## Documentation & Verification
 - User guide & strong live-site warnings: [README.md](README.md)
 - Technical architecture, API routes & security model: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Always run offline verification after edits: `pnpm run typecheck`, `pnpm test` (40/40), `pnpm run build`.
+- Always run offline verification after edits: `pnpm run typecheck`, `pnpm test` (43/43), `pnpm run build`.
 
 ## Next Roadmap Ideas
 - [ ] Run first live `dry-run --fast`, full `dry-run`, and `sync` against enrolled courses (with explicit user confirmation first)

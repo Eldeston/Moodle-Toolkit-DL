@@ -221,10 +221,10 @@ async function rewriteIndexLinks(
       if (oldLink === newLink) continue;
       if (rep.badge) {
         const lineRe = new RegExp(
-          `(\\]\\()${escapeRegExp(oldLink)}(\\))(?:\\s*\\*\\((?:same file as|linked to) [^)]+\\)\\*)?`,
+          `(\\]\\()${escapeRegExp(oldLink)}(\\))(\\s*·\\s*\\*[^*\\n]+\\*)?(?:\\s*\\*\\((?:same file as|linked to) [^)]+\\)\\*)?`,
           'g',
         );
-        updated = updated.replace(lineRe, `$1${newLink}$2 *(${rep.badge})*`);
+        updated = updated.replace(lineRe, `$1${newLink}$2$3 *(${rep.badge})*`);
       } else {
         const linkRe = new RegExp(`(\\]\\()${escapeRegExp(oldLink)}(\\))`, 'g');
         updated = updated.replace(linkRe, `$1${newLink}$2`);
@@ -491,13 +491,23 @@ export async function cleanExistingArchive(
       }
 
       const dedupeLinkRewrites: Array<{ oldRel: string; newRel: string; badge: string }> = [];
+      const courseAuditDuplicates: NonNullable<NonNullable<typeof audit>['duplicates']> = [];
+      const manifestByRel = new Map<string, (typeof manifest.entries)[string]>();
+      for (const entry of Object.values(manifest.entries)) {
+        manifestByRel.set(entry.relativePath, entry);
+      }
 
       for (const bucket of bySize.values()) {
         if (bucket.length < 2) continue;
         const byHash = new Map<string, WalkedFile[]>();
         for (const f of bucket) {
           try {
-            const hash = await sha1File(f.absPath);
+            const cached = manifestByRel.get(f.relPath);
+            const hash = cached?.fileSha1 && cached.sizeBytes === f.size ? cached.fileSha1 : await sha1File(f.absPath);
+            if (cached && cached.fileSha1 !== hash) {
+              cached.fileSha1 = hash;
+              manifestDirty = true;
+            }
             const grp = byHash.get(hash) ?? [];
             grp.push(f);
             byHash.set(hash, grp);
@@ -571,6 +581,38 @@ export async function cleanExistingArchive(
             duplicates: dupPaths,
             action: dedupedAny ? 'deduplicated' : 'marked',
           });
+          courseAuditDuplicates.push({
+            kept: canonical.relPath,
+            duplicates: dupPaths,
+            sha1: hash,
+            action: dedupedAny ? 'deduplicated' : 'marked',
+          });
+        }
+      }
+
+      if (audit && !dryRun) {
+        // Merge previously deduplicated audit entries so metadata stays complete across offline runs.
+        const prevByCanon = new Map<string, { dups: string[]; sha1?: string }>();
+        for (const item of Object.values(audit.items)) {
+          if (!item.duplicateOf) continue;
+          const fullRel = joinRelativePath([courseFolder, item.localPath]);
+          const rec = prevByCanon.get(item.duplicateOf) ?? { dups: [], sha1: item.fileSha1 };
+          if (!rec.dups.includes(fullRel)) rec.dups.push(fullRel);
+          if (!rec.sha1 && item.fileSha1) rec.sha1 = item.fileSha1;
+          prevByCanon.set(item.duplicateOf, rec);
+        }
+        for (const [kept, rec] of prevByCanon.entries()) {
+          const existingGrp = courseAuditDuplicates.find((g) => g.kept === kept);
+          if (existingGrp) {
+            for (const d of rec.dups) if (!existingGrp.duplicates.includes(d)) existingGrp.duplicates.push(d);
+            if (!existingGrp.sha1 && rec.sha1) existingGrp.sha1 = rec.sha1;
+          } else {
+            courseAuditDuplicates.push({ kept, duplicates: rec.dups, sha1: rec.sha1, action: 'deduplicated' });
+          }
+        }
+        if (courseAuditDuplicates.length > 0) {
+          audit.duplicates = courseAuditDuplicates;
+          auditDirty = true;
         }
       }
 

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { cleanHeadingTitle, htmlToMarkdown } from './html.js';
+import { cleanHeadingTitle, formatMoodleDateShort, htmlToMarkdown } from './html.js';
 import { fixGluedAcademicPrefixes, resolveCleanupSettings } from './naming.js';
 import { joinRelativePath, sanitizeSegment, toFsPath } from './paths.js';
 import type { ArchiveItem, CleanupSettings, CourseScanResult, CourseSectionNode } from './types.js';
@@ -161,6 +161,7 @@ function renderGroupedSectionItems(
   fromDir: string,
   actualPaths: Map<string, string>,
   duplicateNotes?: Map<string, string>,
+  itemDates?: Map<string, string>,
 ): string[] {
   const groups: Array<{ heading: string; items: ArchiveItem[] }> = [
     { heading: 'Assessments', items: [] },
@@ -192,9 +193,12 @@ function renderGroupedSectionItems(
     if (g.items.length === 0) continue;
     const lines = g.items.map((item) => {
       const target = actualPaths.get(item.key) ?? joinRelativePath([courseFolder, item.relativePath]);
+      const dateStr = formatMoodleDateShort(itemDates?.get(item.key) ?? item.moodleDate);
       const note = duplicateNotes?.get(item.key);
-      const link = `- [${item.title}](${markdownRelativeLink(fromDir, target)})`;
-      return note ? `${link} *(${note})*` : link;
+      let line = `- [${item.title}](${markdownRelativeLink(fromDir, target)})`;
+      if (dateStr) line += ` · *${dateStr}*`;
+      if (note) line += ` *(${note})*`;
+      return line;
     });
     blocks.push(`### ${g.heading}\n\n${lines.join('\n')}`);
   }
@@ -221,6 +225,8 @@ export interface BuildIndexesOptions {
   cleanup?: Partial<CleanupSettings>;
   /** Optional per-item read-only note (e.g. "same file as 05 Week 03" or "linked to 05 Week 03"). */
   duplicateNotes?: Map<string, string>;
+  /** Optional per-item Moodle creation/upload/modified date (ISO or raw string). */
+  itemDates?: Map<string, string>;
 }
 
 /**
@@ -237,6 +243,7 @@ export function buildObsidianIndexes(
 ): GeneratedIndexFile[] {
   const cleanup = resolveCleanupSettings(options.cleanup);
   const duplicateNotes = options.duplicateNotes;
+  const itemDates = options.itemDates;
   const outputs: GeneratedIndexFile[] = [];
   const assessmentsByCourse: Array<{ courseName: string; courseIndexRel: string; rows: AssessmentRow[] }> = [];
   const courseTableRows: string[] = [];
@@ -330,7 +337,7 @@ export function buildObsidianIndexes(
       }
 
       const secItems = itemsBySectionKey.get(sec.pathParts.join('/')) ?? [];
-      contentBlocks.push(...renderGroupedSectionItems(secItems, courseFolder, secDirRel, actualPaths, duplicateNotes));
+      contentBlocks.push(...renderGroupedSectionItems(secItems, courseFolder, secDirRel, actualPaths, duplicateNotes, itemDates));
 
       const secForms = notedBySectionKey.get(sec.pathParts.join('/')) ?? [];
       if (secForms.length > 0) {
