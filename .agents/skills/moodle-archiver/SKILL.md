@@ -47,7 +47,7 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 - `--max-file-mb <n>` — Optional per-file download size cap in MiB (`0` = unlimited).
 - `--env-file <file>` — Load defaults/credentials from a specific `.env` file (default: `./.env`).
 - `--fast` — Skip per-activity expansion during `dry-run` for a faster preview (2 requests/course).
-- `--skip-known` — Skip re-expanding static modules (`folder`, `page`, `url`, `book`, `lesson`, `workshop`) already archived on disk (still checks `assign`, `forum`, `quiz`, and newly added items).
+- `--skip-known` — Skip re-expanding static modules (`folder`, `page`, `url`, `book`, `lesson`, `workshop`) already archived on disk (honors `duplicateOf` canonical files when `--dedupe` is enabled; still checks `assign`, `forum`, `quiz`, and newly added items).
 - `--link-format url|html` — Export Moodle URL resources as Windows `.url` shortcuts (default) or `.html` redirects.
 - `--html-snapshots` — Also save standalone `.html` snapshots alongside `.md` pages, books, and forums.
 - `--name-source site|original` — Use Moodle display title (default) or server `Content-Disposition` filename as-is.
@@ -74,7 +74,7 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 ## Build & Verify
 ```powershell
 pnpm run typecheck
-pnpm test   # 40/40 offline tests
+pnpm test   # 43/43 offline tests
 pnpm run build
 ```
 
