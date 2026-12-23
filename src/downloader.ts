@@ -24,6 +24,12 @@ import {
   type CourseAuditSuppressedLabel,
 } from './manifest.js';
 import {
+  findFileInMoodleZip,
+  parseMoodleCourseZip,
+  parseZipBuffer,
+  type ParsedMoodleCourseZip,
+} from './moodle-zip.js';
+import {
   LEGACY_COURSE_SUMMARY_FILENAME,
   LEGACY_INDEX_FILENAME,
   LEGACY_SECTION_SUMMARY_FILENAME,
@@ -453,6 +459,7 @@ export function buildCourseReport(
     courseId: scan.course.id,
     courseName: scan.course.fullname,
     source: scan.source,
+    downloadContentAvailable: Boolean(scan.downloadContentUrl),
     totalItems: scan.items.length,
     newItems,
     modifiedItems,
@@ -516,9 +523,22 @@ export async function syncCourses(
     number,
     { folder: string; previousFolders: Set<string>; file: CourseAuditFile; prevSig?: string }
   >();
+  const courseZips = new Map<number, ParsedMoodleCourseZip>();
 
   for (const scan of scans) {
     syncedCourseIds.add(scan.course.id);
+    if (scan.courseZip) {
+      courseZips.set(scan.course.id, scan.courseZip as ParsedMoodleCourseZip);
+    } else if (!dryRun && options.useCourseZip && scan.downloadContentUrl && typeof client.downloadCourseZip === 'function') {
+      const zipBuf = await client.downloadCourseZip(scan.downloadContentUrl, options.signal).catch(() => null);
+      if (zipBuf) {
+        try {
+          courseZips.set(scan.course.id, parseMoodleCourseZip(parseZipBuffer(zipBuf)));
+        } catch {
+          // Fall back seamlessly to normal individual file downloads.
+        }
+      }
+    }
     const courseFolder = resolveCourseFolderName(
       scan.course.fullname,
       scan.course.shortname,
@@ -1168,6 +1188,92 @@ export async function syncCourses(
             });
             continue;
           }
+        }
+
+        // Hybrid bulk-ZIP optimization: if this file is already inside Moodle's bulk course ZIP,
+        // extract it directly from memory with 0 extra HTTP GET requests!
+        const zipMatch = findFileInMoodleZip(courseZips.get(item.courseId), item.moduleId, [
+          path.posix.basename(item.relativePath),
+          item.title,
+        ]);
+        if (zipMatch) {
+          const zipBytes = zipMatch.readBuffer();
+          if (maxFileSizeBytes > 0 && zipBytes.byteLength > maxFileSizeBytes) {
+            skippedLarge += 1;
+            skipped += 1;
+            completed += 1;
+            options.onProgress?.({
+              phase: 'item-skip',
+              completed,
+              total: workQueue.length,
+              bytesWritten,
+              ...progressCounts(),
+              item,
+              skipReason: 'exceeds-size-limit',
+            });
+            continue;
+          }
+          const zipExt = path.posix.extname(zipMatch.filename);
+          const curExt = path.posix.extname(desiredRel);
+          const withExtRel = !curExt && zipExt ? `${desiredRel}${zipExt}` : desiredRel;
+          const relPath = ensureUniqueRelativePath(withExtRel, usedPaths);
+          const absPath = toFsPath(options.outDir, relPath, useLongPaths);
+          await fs.mkdir(path.dirname(absPath), { recursive: true });
+          await fs.writeFile(absPath, zipBytes);
+          markActivePath(relPath);
+          const formatUpgraded = Boolean(existing && existing.relativePath !== relPath);
+          if (formatUpgraded) supersededPaths.add(existing!.relativePath);
+          const fileSha1 = crypto.createHash('sha1').update(zipBytes).digest('hex');
+          const resolvedDate = item.moodleDate ?? existing?.moodleDate;
+          upsertManifestEntry(manifest, {
+            key: item.key,
+            courseId: item.courseId,
+            relativePath: relPath,
+            savedPath: path.resolve(options.outDir, ...relPath.split('/')),
+            originalFilename: zipMatch.filename,
+            url: item.url,
+            fileSha1,
+            sizeBytes: zipBytes.byteLength,
+            moodleDate: resolvedDate,
+            downloadedAt: new Date().toISOString(),
+          });
+          const localRel = relPath.startsWith(`${courseFolder}/`) ? relPath.slice(courseFolder.length + 1) : relPath;
+          recordAudit({
+            key: item.key,
+            moduleType: item.moduleType,
+            kind: item.kind,
+            title: item.title,
+            sourceUrl: item.url,
+            localPath: localRel,
+            originalFilename: zipMatch.filename,
+            status: 'downloaded',
+            sizeBytes: zipBytes.byteLength,
+            fileSha1,
+            moodleDate: resolvedDate,
+            updatedAt: new Date().toISOString(),
+          });
+          client.logger.info('sync', 'item.extracted-from-course-zip', {
+            title: item.title,
+            to: relPath,
+            bytes: zipBytes.byteLength,
+          });
+          downloaded += 1;
+          if (formatUpgraded) migrated += 1;
+          else if (existing) updatedCount += 1;
+          else newCount += 1;
+          bytesWritten += zipBytes.byteLength;
+          completed += 1;
+          options.onProgress?.({
+            phase: 'item-done',
+            completed,
+            total: workQueue.length,
+            bytesWritten,
+            ...progressCounts(),
+            item,
+            savedPath: relPath,
+            changeKind: formatUpgraded ? 'format-upgraded' : existing ? 'updated' : 'new',
+          });
+          continue;
         }
 
         const streamed = await streamDownloadWithRetry(

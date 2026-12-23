@@ -12,6 +12,12 @@ import {
   type CourseAuditFile,
 } from './manifest.js';
 import {
+  detectCourseDownloadContent,
+  parseMoodleCourseZip,
+  parseZipBuffer,
+  type ParsedMoodleCourseZip,
+} from './moodle-zip.js';
+import {
   applyMarkdownCleanup,
   buildLinkExport,
   buildStandaloneHtml,
@@ -101,6 +107,8 @@ export interface ScanCourseOptions {
   skipKnownModules?: boolean;
   /** Save exact sesskey-redacted Moodle HTML pages & AJAX state into `<outDir>/.audits/raw-html/` (0 extra requests; default: true when outDir is set). */
   saveRawHtml?: boolean;
+  /** When Moodle's built-in "Download course content" ZIP is available, fetch 1 bulk ZIP and reuse its static pages/folders/files. */
+  useCourseZip?: boolean;
 }
 
 const STATIC_SKIPPABLE_MODULES = new Set<ModuleKind>(['folder', 'page', 'url', 'book', 'lesson', 'workshop']);
@@ -748,6 +756,23 @@ export async function scanCourse(
   }
 
   await saveRaw('course.html', pageRes.text);
+  const downloadContent = detectCourseDownloadContent(pageRes.text, client.baseUrl);
+  let courseZip: ParsedMoodleCourseZip | undefined;
+  if (options.useCourseZip && expandActivities && downloadContent && typeof client.downloadCourseZip === 'function') {
+    const zipBuf = await client.downloadCourseZip(downloadContent.url, signal).catch(() => null);
+    if (zipBuf) {
+      try {
+        courseZip = parseMoodleCourseZip(parseZipBuffer(zipBuf));
+        client.logger.info('scan', 'course.zip-loaded', {
+          courseId: course.id,
+          modulesInZip: courseZip.byCmid.size,
+          filesInZip: courseZip.totalFiles,
+        });
+      } catch (err) {
+        warnings.push(`Could not parse Moodle course ZIP for "${course.fullname}" (falling back to normal sync): ${(err as Error).message}`);
+      }
+    }
+  }
   const domData = parseCourseDom(pageRes.text, client.baseUrl, naming, cleanup);
   client.logger.snapshot(`course-${course.id}.html`, pageRes.text);
   const $courseDom = cheerio.load(pageRes.text);
@@ -1259,6 +1284,98 @@ export async function scanCourse(
       continue;
     }
 
+    // Hybrid bulk-ZIP optimization: if this folder or page is already inside Moodle's bulk course ZIP,
+    // extract it locally with 0 extra HTTP activity requests!
+    const zipMod = courseZip?.byCmid.get(Number(mod.id));
+    if (zipMod && mod.module === 'page' && zipMod.contentHtmlFiles.length > 0) {
+      const pageHtml = zipMod.contentHtmlFiles[0]!.html;
+      await saveRaw(`page-${mod.id}.html`, pageHtml);
+      const $p = cheerio.load(pageHtml);
+      const bodyHtml = $p('#region-main [role="main"], .generalbox, body').first().html() || pageHtml;
+      const md = withMoodleSourceLink(
+        htmlToMarkdown(bodyHtml, client.baseUrl, mod.name, cleanup),
+        mod.url,
+        'Open Page on Moodle',
+        mod.moodleDate,
+      );
+      const fname = formatLayeredFileName(
+        {
+          courseName: resolvedCourse.fullname,
+          courseShortName: resolvedCourse.shortname,
+          sectionTitle: mod.sectionTitle,
+          subsectionTitle: mod.subsectionTitle,
+          orderIndex: mod.orderIndex,
+          siteTitle: mod.name,
+          ext: '.md',
+        },
+        naming,
+        cleanup,
+      );
+      items.push({
+        key: `course:${course.id}:page:${mod.id}:md`,
+        courseId: course.id,
+        courseName: resolvedCourse.fullname,
+        courseShortName: resolvedCourse.shortname,
+        orderIndex: mod.orderIndex,
+        sectionPath: mod.sectionPath,
+        sectionTitle: mod.sectionTitle,
+        subsectionTitle: mod.subsectionTitle,
+        moduleId: mod.id,
+        moduleType: 'page',
+        kind: 'markdown',
+        title: mod.name,
+        relativePath: joinRelativePath([...mod.sectionPath, fname]),
+        url: mod.url,
+        content: md,
+        contentHash: sha1(normalizeMoodleHtmlForHash(md)),
+        sizeBytes: Buffer.byteLength(md, 'utf8'),
+        moodleDate: mod.moodleDate,
+      });
+      skippedKnownModules += 1;
+      continue;
+    }
+    if (zipMod && mod.module === 'folder' && zipMod.files.length > 0) {
+      const folderName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
+      for (let fi = 0; fi < zipMod.files.length; fi += 1) {
+        const zf = zipMod.files[fi]!;
+        const subParts = zf.relPath.split('/').slice(0, -1).map((seg) => sanitizeSegment(seg, { fallback: 'Subfolder' }));
+        const fname = formatLayeredFileName(
+          {
+            courseName: resolvedCourse.fullname,
+            courseShortName: resolvedCourse.shortname,
+            sectionTitle: mod.sectionTitle,
+            subsectionTitle: mod.subsectionTitle,
+            orderIndex: fi + 1,
+            siteTitle: zf.filename,
+            originalFilename: zf.filename,
+          },
+          naming,
+          cleanup,
+        );
+        items.push({
+          key: `course:${course.id}:folder:${mod.id}:${sha1(zf.relPath).slice(0, 12)}`,
+          courseId: course.id,
+          courseName: resolvedCourse.fullname,
+          courseShortName: resolvedCourse.shortname,
+          orderIndex: fi + 1,
+          sectionPath: mod.sectionPath,
+          sectionTitle: mod.sectionTitle,
+          subsectionTitle: mod.subsectionTitle,
+          moduleFolder: folderName,
+          moduleId: mod.id,
+          moduleType: 'folder',
+          kind: 'file',
+          title: zf.filename,
+          relativePath: joinRelativePath([...mod.sectionPath, folderName, ...subParts, fname]),
+          url: mod.url,
+          sizeBytes: zf.sizeBytes,
+          moodleDate: mod.moodleDate,
+        });
+      }
+      skippedKnownModules += 1;
+      continue;
+    }
+
     modulesToExpand.push(mod);
   }
   if (inlineFoldersExtracted > 0 || skippedKnownModules > 0) {
@@ -1373,6 +1490,8 @@ export async function scanCourse(
     course: resolvedCourse,
     source,
     courseSummaryHtml: domData.courseSummaryHtml,
+    downloadContentUrl: downloadContent?.url,
+    courseZip,
     sections,
     items: finalItems,
     notedForms,

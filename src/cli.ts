@@ -58,6 +58,7 @@ interface ParsedArgs {
   dryRunFlag: boolean;
   skipKnown: boolean;
   force: boolean;
+  useCourseZip: boolean;
   acceptLiveNotice: boolean;
   port: number;
   naming: NamingSettings;
@@ -167,6 +168,7 @@ function parseArgs(argv: string[]): ParsedArgs {
     dryRunFlag: false,
     skipKnown: false,
     force: false,
+    useCourseZip: true,
     acceptLiveNotice: false,
     port: envCfg.port ?? 4310,
     naming: { ...DEFAULT_NAMING_SETTINGS },
@@ -357,6 +359,12 @@ function parseArgs(argv: string[]): ParsedArgs {
         break;
       case '--force':
         args.force = true;
+        break;
+      case '--course-zip':
+        args.useCourseZip = true;
+        break;
+      case '--no-course-zip':
+        args.useCourseZip = false;
         break;
       case '-y':
       case '--yes':
@@ -908,6 +916,7 @@ async function main(): Promise<void> {
           expandActivities: !args.fast,
           outDir: args.outDir,
           skipKnownModules: args.skipKnown,
+          useCourseZip: !isDryRun && args.useCourseZip,
           linkFormat: args.linkFormat,
           includeHtmlSnapshots: args.includeHtmlSnapshots,
           naming: args.naming,
@@ -936,6 +945,7 @@ async function main(): Promise<void> {
         concurrency: args.concurrency,
         maxFileSizeMb: args.maxFileSizeMb,
         force: args.force,
+        useCourseZip: !isDryRun && args.useCourseZip,
         linkFormat: args.linkFormat,
         includeHtmlSnapshots: args.includeHtmlSnapshots,
         naming: args.naming,

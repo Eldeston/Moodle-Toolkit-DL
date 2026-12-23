@@ -1193,6 +1193,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           concurrency?: number;
           maxFileSizeMb?: number;
           force?: boolean;
+          useCourseZip?: boolean;
           skipKnownModules?: boolean;
           courseIds?: number[];
           selectedKeys?: string[];
@@ -1252,6 +1253,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
                     expandActivities: true,
                     outDir: state.outDir,
                     skipKnownModules: Boolean(body.skipKnownModules),
+                    useCourseZip: body.useCourseZip !== false,
                     linkFormat: state.linkFormat,
                     includeHtmlSnapshots: state.includeHtmlSnapshots,
                     naming: state.naming,
@@ -1284,6 +1286,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
             concurrency: body.concurrency ?? state.concurrency ?? envCfg.concurrency ?? 5,
             maxFileSizeMb: state.maxFileSizeMb,
             force: Boolean(body.force),
+            useCourseZip: body.useCourseZip !== false,
             linkFormat: state.linkFormat,
             naming: state.naming,
             cleanup: state.cleanup,

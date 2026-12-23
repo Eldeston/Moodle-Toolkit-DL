@@ -13,5 +13,6 @@ export * from './profiles.js';
 export * from './obsidian.js';
 export * from './cleanup.js';
 export * from './zip.js';
+export * from './moodle-zip.js';
 export * from './downloader.js';
 export * from './server.js';

@@ -302,6 +302,70 @@ export class MoodleClient {
   }
 
   /**
+   * Download Moodle's built-in "Download course content" bulk ZIP (`/course/downloadcontent.php`)
+   * in a single HTTP request (tries standard confirmation POST with sesskey first, then GET fallback).
+   * Returns `null` if the server does not return a valid ZIP archive.
+   */
+  async downloadCourseZip(downloadContentUrl: string, signal?: AbortSignal): Promise<Buffer | null> {
+    const isZipMagic = (b: Buffer): boolean =>
+      b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && (b[2] === 0x03 || b[2] === 0x05);
+
+    const parsed = new URL(downloadContentUrl, `${this.baseUrl}/`);
+    if (parsed.origin !== this.origin) return null;
+
+    // Attempt 1: Standard Moodle 4.x confirmation POST (contextid + sesskey + download=1)
+    if (this.cachedSesskey) {
+      const form = new URLSearchParams();
+      const ctx = parsed.searchParams.get('contextid');
+      if (ctx) form.set('contextid', ctx);
+      const id = parsed.searchParams.get('id');
+      if (id) form.set('id', id);
+      form.set('sesskey', this.cachedSesskey);
+      form.set('download', '1');
+      try {
+        const { response } = await this.request(
+          parsed.href,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: form.toString(),
+          },
+          { signal },
+        );
+        if (response.ok) {
+          const buf = Buffer.from(await response.arrayBuffer());
+          if (isZipMagic(buf)) {
+            this.logger.info('http', 'course-zip.downloaded', { method: 'POST', bytes: buf.length });
+            return buf;
+          }
+        }
+      } catch {
+        // Fall through to GET attempt.
+      }
+    }
+
+    // Attempt 2: Direct GET (some Moodle setups/proxies stream ZIP on GET with download=1)
+    try {
+      const getUrl = new URL(parsed.href);
+      if (!getUrl.searchParams.has('download')) getUrl.searchParams.set('download', '1');
+      if (this.cachedSesskey && !getUrl.searchParams.has('sesskey')) {
+        getUrl.searchParams.set('sesskey', this.cachedSesskey);
+      }
+      const { response } = await this.request(getUrl.href, { method: 'GET' }, { signal });
+      if (response.ok) {
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (isZipMagic(buf)) {
+          this.logger.info('http', 'course-zip.downloaded', { method: 'GET', bytes: buf.length });
+          return buf;
+        }
+      }
+    } catch {
+      // Fall back cleanly to individual file downloads.
+    }
+    return null;
+  }
+
+  /**
    * Probe a Moodle site without credentials to check reachability, version, and API availability.
    * Cached per client instance so it runs only once unless force=true.
    */

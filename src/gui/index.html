@@ -492,6 +492,7 @@
           <div class="row" style="margin-bottom:6px;">
             <select id="profile-select" class="grow" title="Switch between configured Moodle site profiles"></select>
             <button id="add-profile-toggle-btn" class="ghost" style="padding:6px 10px;" title="Add a new Moodle site profile (auto-migrates flat courses/ if present)">+ Site</button>
+            <button id="rename-profile-btn" class="ghost hidden" style="padding:6px 10px;" title="Rename the active site profile label or vault folder">Edit</button>
             <button id="delete-profile-btn" class="ghost hidden" style="padding:6px 10px;" title="Remove the selected site profile from the registry (local files are never deleted)">Remove</button>
           </div>
           <div id="add-profile-panel" class="hidden" style="padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:#050505;margin-bottom:8px;">
@@ -690,6 +691,9 @@
             </label>
             <label class="check-label" style="margin:0;" title="Skip re-scanning static folders, pages, books, and links already archived on disk (cuts incremental HTTP requests by ~50–75% while still checking assignments, forums, and new items).">
               <input id="skip-known" type="checkbox" /> Skip known
+            </label>
+            <label class="check-label" style="margin:0;" title="When a Moodle site enables built-in 'Download course content', fetch 1 bulk course ZIP per course and extract static pages/folders/files locally (dramatically reduces HTTP requests; dynamic grades &amp; forums still sync normally).">
+              <input id="use-course-zip" type="checkbox" checked /> Bulk ZIP
             </label>
             <label class="check-label" style="margin:0;" title="Re-download items even if already recorded in .moodle-archiver-manifest.json or _audit.json.">
               <input id="force-sync" type="checkbox" /> Force
@@ -1610,6 +1614,7 @@
             concurrency: Math.max(1, Math.min(24, Number($('concurrency').value) || 5)),
             maxFileSizeMb: Math.max(0, Number($('max-file-mb').value) || 0),
             force: $('force-sync').checked,
+            useCourseZip: $('use-course-zip').checked,
             skipKnownModules: $('skip-known').checked,
             linkFormat: $('link-format').value,
             includeHtmlSnapshots: $('html-snapshots').checked,
@@ -1754,7 +1759,9 @@
     });
     evSource.onerror = () => { $('sse-dot').style.background = 'var(--warn)'; };
 
+    let cachedProfiles = [];
     function renderProfilesUI(profiles, activeId, flatArchive) {
+      cachedProfiles = profiles || [];
       const sel = $('profile-select');
       sel.innerHTML = '';
       if (!profiles || profiles.length === 0) {
@@ -1763,6 +1770,7 @@
         opt.textContent = 'Default (single site · ./courses)';
         sel.appendChild(opt);
         $('delete-profile-btn').classList.add('hidden');
+        $('rename-profile-btn').classList.add('hidden');
       } else {
         for (const p of profiles) {
           const opt = document.createElement('option');
@@ -1772,6 +1780,7 @@
           sel.appendChild(opt);
         }
         $('delete-profile-btn').classList.toggle('hidden', !activeId);
+        $('rename-profile-btn').classList.toggle('hidden', !activeId);
       }
       const flatBanner = $('flat-migrate-banner');
       if (flatArchive && flatArchive.isFlat) {
@@ -1820,10 +1829,29 @@
       }
     }
 
+    let editingProfileId = null;
     $('add-profile-toggle-btn').addEventListener('click', () => {
+      editingProfileId = null;
+      $('new-profile-label').value = '';
+      $('new-profile-url').value = '';
+      $('new-profile-outdir').value = '';
+      $('new-profile-env').value = '';
+      $('new-profile-shared').checked = true;
       $('add-profile-panel').classList.toggle('hidden');
     });
+    $('rename-profile-btn').addEventListener('click', () => {
+      const cur = cachedProfiles.find((p) => p.id === $('profile-select').value);
+      if (!cur) return;
+      editingProfileId = cur.id;
+      $('new-profile-label').value = cur.label || '';
+      $('new-profile-url').value = cur.baseUrl || '';
+      $('new-profile-outdir').value = cur.outDir || '';
+      $('new-profile-env').value = cur.cookiesFile || cur.envFile || '';
+      $('new-profile-shared').checked = cur.useSharedSettings !== false;
+      $('add-profile-panel').classList.remove('hidden');
+    });
     $('cancel-profile-btn').addEventListener('click', () => {
+      editingProfileId = null;
       $('add-profile-panel').classList.add('hidden');
     });
     $('save-profile-btn').addEventListener('click', async () => {
@@ -1842,6 +1870,7 @@
         await api('/api/profiles/save', {
           method: 'POST',
           body: JSON.stringify({
+            id: editingProfileId || undefined,
             label: label || undefined,
             baseUrl,
             outDir: outDir || undefined,

@@ -7,6 +7,16 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.0.22] — 2026-12-23
+### Added
+- **Moodle Built-in "Download Course Content" Bulk-ZIP Support (`src/moodle-zip.ts`, `src/client.ts`, `src/scanner.ts`, `src/downloader.ts`, GUI & CLI):**
+  - Pure-Node ZIP reader (`parseZipBuffer`) with Zip-Slip path guards and decompression size caps (zero new npm dependencies).
+  - Auto-detects Moodle's `/course/downloadcontent.php` bulk-ZIP endpoint from `course.html` (0 extra requests).
+  - When **Bulk ZIP** (`useCourseZip`, enabled by default; `--no-course-zip` to disable) is active on a supported site, fetches 1 bulk course ZIP per course and extracts static `page` HTML, `folder` files, and `resource` binaries directly from the ZIP with **0 individual activity/file GETs**, while seamlessly falling back to normal polite fetching for dynamic items (assignment feedback, forums, quizzes).
+- **Upfront Site Profile Edit/Rename (`src/gui/index.html`):**
+  - Added an **Edit** button next to **`+ Site`** at the top of the **Connect** card so you can rename the active site label or vault folder right at the start.
+- Added offline test #53 verifying 1-request bulk-ZIP extraction with 0 individual activity/file GETs → **53/53**.
+
 ## [1.0.21] — 2026-12-23
 ### Fixed
 - **Duplicate course folders on course rename / short alias (`src/downloader.ts`, `src/manifest.ts`):**

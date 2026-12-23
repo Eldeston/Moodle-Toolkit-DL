@@ -181,6 +181,10 @@ export interface CourseScanResult {
   course: CourseSummary;
   source: 'ajax' | 'dom';
   courseSummaryHtml?: string;
+  /** Detected Moodle built-in "Download course content" bulk-ZIP endpoint (`downloadcontent.php`), if enabled on this site. */
+  downloadContentUrl?: string;
+  /** Optional in-memory parsed Moodle course ZIP (non-JSON-serialized runtime cache reused by syncCourses). */
+  courseZip?: unknown;
   sections: CourseSectionNode[];
   items: ArchiveItem[];
   /** Form/poll modules (feedback, choice, survey, questionnaire) noted unlinked in indexes. */
@@ -193,6 +197,8 @@ export interface DryRunCourseReport {
   courseId: number;
   courseName: string;
   source: 'ajax' | 'dom';
+  /** True when Moodle's built-in "Download course content" bulk-ZIP endpoint was detected on the course page. */
+  downloadContentAvailable?: boolean;
   totalItems: number;
   newItems: number;
   modifiedItems: number;
@@ -251,6 +257,8 @@ export interface SyncOptions {
   /** Optional per-file download size limit in MiB (0 or omitted = unlimited). */
   maxFileSizeMb?: number;
   force?: boolean;
+  /** When Moodle's built-in "Download course content" ZIP is available, download 1 bulk ZIP per course instead of individual file GETs. */
+  useCourseZip?: boolean;
   linkFormat?: 'url' | 'html';
   includeHtmlSnapshots?: boolean;
   useLongPaths?: boolean;

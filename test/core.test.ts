@@ -31,6 +31,7 @@ import {
   deleteProfile,
   describeCleanupRisks,
   detectAccessWarning,
+  detectCourseDownloadContent,
   detectFlatArchive,
   encodeMarkdownPath,
   ensureUniqueRelativePath,
@@ -70,6 +71,8 @@ import {
   parseAssignmentHtml,
   parseCourseDom,
   parseEnvContent,
+  parseMoodleCourseZip,
+  parseZipBuffer,
   purgeArchivedCourses,
   readEnvConfig,
   readableLinkLabel,
@@ -3512,6 +3515,119 @@ test('real-world Word CodeBlock boxes, GFM tables, bold-in-code, and renamed cou
 
     await fs.access(path.join(tmpDir, 'MAD', 'MAD Index.md'));
     await assert.rejects(fs.access(path.join(tmpDir, 'Mobile Application Development')));
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('moodle bulk course ZIP: detects downloadcontent.php and extracts page/folder/resource in 1 ZIP request (0 individual GETs)', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-bulk-zip-'));
+  const zipStageDir = path.join(tmpDir, 'zip-stage');
+  const outDir = path.join(tmpDir, 'out');
+  const zipPath = path.join(tmpDir, 'course-90.zip');
+
+  // Build a realistic Moodle "Download course content" ZIP structure using our own ZIP writer.
+  await fs.mkdir(path.join(zipStageDir, 'Page_Welcome_Guide_901', 'content'), { recursive: true });
+  await fs.mkdir(path.join(zipStageDir, 'Folder_Week_1_Materials_902', 'content'), { recursive: true });
+  await fs.mkdir(path.join(zipStageDir, 'File_Syllabus_903', 'content'), { recursive: true });
+  await fs.writeFile(path.join(zipStageDir, 'index.html'), '<html><body><h1>Bulk ZIP Course</h1></body></html>', 'utf8');
+  await fs.writeFile(
+    path.join(zipStageDir, 'Page_Welcome_Guide_901', 'content', 'index.html'),
+    '<html><body><div id="region-main"><div role="main"><p>Extracted from bulk ZIP!</p></div></div></body></html>',
+    'utf8',
+  );
+  await fs.writeFile(path.join(zipStageDir, 'Folder_Week_1_Materials_902', 'content', 'Slides.pdf'), '%PDF-1.4 slides', 'utf8');
+  await fs.writeFile(path.join(zipStageDir, 'Folder_Week_1_Materials_902', 'content', 'Notes.txt'), 'Week 1 notes', 'utf8');
+  await fs.writeFile(path.join(zipStageDir, 'File_Syllabus_903', 'content', 'Syllabus.pdf'), '%PDF-1.4 syllabus', 'utf8');
+  await createCleanZipFile(zipStageDir, zipPath);
+  const zipBuf = await fs.readFile(zipPath);
+
+  // Verify pure-Node ZIP reader & Moodle course-ZIP parser directly.
+  const parsedZip = parseMoodleCourseZip(parseZipBuffer(zipBuf));
+  assert.equal(parsedZip.courseTitle, 'Bulk ZIP Course');
+  assert.equal(parsedZip.byCmid.size, 3);
+  assert.equal(parsedZip.totalFiles, 3);
+
+  let downloadZipHits = 0;
+  let individualActivityHits = 0;
+
+  const mock = http.createServer((req, res) => {
+    const u = req.url || '';
+    if (u.includes('/course/view.php')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <html><body>
+          <script>M.cfg = {"sesskey":"testkey123"};</script>
+          <a href="/course/downloadcontent.php?contextid=900">Download course content</a>
+          <h1>Bulk ZIP Course</h1>
+          <li class="section" data-sectionid="1" data-section="1">
+            <div class="course-section-header"><span class="sectionname">Week 1</span></div>
+            <ul class="section">
+              <li class="activity modtype_page" data-id="901">
+                <a class="aalink" href="/mod/page/view.php?id=901"><span class="instancename">Welcome Guide</span></a>
+              </li>
+              <li class="activity modtype_folder" data-id="902">
+                <a class="aalink" href="/mod/folder/view.php?id=902"><span class="instancename">Week 1 Materials</span></a>
+              </li>
+              <li class="activity modtype_resource" data-id="903">
+                <a class="aalink" href="/mod/resource/view.php?id=903"><span class="instancename">Syllabus</span></a>
+              </li>
+            </ul>
+          </li>
+        </body></html>
+      `);
+      return;
+    }
+    if (u.includes('/course/downloadcontent.php')) {
+      downloadZipHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/zip' });
+      res.end(zipBuf);
+      return;
+    }
+    if (u.includes('/mod/') || u.includes('/pluginfile.php')) {
+      individualActivityHits += 1;
+      res.writeHead(500);
+      res.end('Should not have fetched individual activity or file when present in bulk ZIP');
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', resolve));
+  const addr = mock.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+  try {
+    const detected = detectCourseDownloadContent(
+      '<a href="/course/downloadcontent.php?contextid=900">Download</a>',
+      baseUrl,
+    );
+    assert.equal(detected?.contextId, 900);
+
+    const client = new MoodleClient({ baseUrl });
+    const course = { id: 90, fullname: 'Bulk ZIP Course', viewUrl: `${baseUrl}/course/view.php?id=90` };
+    const scan = await scanCourse(client, course, {
+      expandActivities: true,
+      outDir,
+      useCourseZip: true,
+    });
+    assert.ok(scan.downloadContentUrl?.includes('/course/downloadcontent.php?contextid=900'));
+
+    const summary = await syncCourses(client, [scan], { outDir, useCourseZip: true });
+    assert.equal(downloadZipHits, 1, 'Should download the course bulk ZIP exactly once');
+    assert.equal(individualActivityHits, 0, 'Should make 0 individual page/folder/resource GETs');
+    assert.equal(summary.failed, 0);
+
+    const pageMd = await fs.readFile(path.join(outDir, 'Bulk ZIP Course', '01 Week 1', 'Welcome Guide.md'), 'utf8');
+    assert.match(pageMd, /Extracted from bulk ZIP!/);
+    const slides = await fs.readFile(
+      path.join(outDir, 'Bulk ZIP Course', '01 Week 1', '02 Week 1 Materials', 'Slides.pdf'),
+      'utf8',
+    );
+    assert.equal(slides, '%PDF-1.4 slides');
+    const syllabus = await fs.readFile(path.join(outDir, 'Bulk ZIP Course', '01 Week 1', 'Syllabus.pdf'), 'utf8');
+    assert.equal(syllabus, '%PDF-1.4 syllabus');
   } finally {
     await new Promise<void>((resolve) => mock.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true });
