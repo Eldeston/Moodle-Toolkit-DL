@@ -85,7 +85,7 @@ After one full sync (with **Skip known static modules** off for that pass), ever
 ## Build & Verify
 ```powershell
 pnpm run typecheck
-pnpm test   # 54/54 offline tests
+pnpm test   # 55/55 offline tests
 pnpm run build
 ```
 

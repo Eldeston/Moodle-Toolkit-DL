@@ -109,6 +109,8 @@ export interface ScanCourseOptions {
   saveRawHtml?: boolean;
   /** When Moodle's built-in "Download course content" ZIP is available, fetch 1 bulk ZIP and reuse its static pages/folders/files. */
   useCourseZip?: boolean;
+  /** True when forcing a full re-download (always permits Course Bulk ZIP even if an existing audit is present). */
+  force?: boolean;
 }
 
 const STATIC_SKIPPABLE_MODULES = new Set<ModuleKind>(['folder', 'page', 'url', 'book', 'lesson', 'workshop']);
@@ -757,22 +759,6 @@ export async function scanCourse(
 
   await saveRaw('course.html', pageRes.text);
   const downloadContent = detectCourseDownloadContent(pageRes.text, client.baseUrl);
-  let courseZip: ParsedMoodleCourseZip | undefined;
-  if (options.useCourseZip && expandActivities && downloadContent && typeof client.downloadCourseZip === 'function') {
-    const zipBuf = await client.downloadCourseZip(downloadContent.url, signal).catch(() => null);
-    if (zipBuf) {
-      try {
-        courseZip = parseMoodleCourseZip(parseZipBuffer(zipBuf));
-        client.logger.info('scan', 'course.zip-loaded', {
-          courseId: course.id,
-          modulesInZip: courseZip.byCmid.size,
-          filesInZip: courseZip.totalFiles,
-        });
-      } catch (err) {
-        warnings.push(`Could not parse Moodle course ZIP for "${course.fullname}" (falling back to normal sync): ${(err as Error).message}`);
-      }
-    }
-  }
   const domData = parseCourseDom(pageRes.text, client.baseUrl, naming, cleanup);
   client.logger.snapshot(`course-${course.id}.html`, pageRes.text);
   const $courseDom = cheerio.load(pageRes.text);
@@ -1061,13 +1047,56 @@ export async function scanCourse(
     `course-${course.id}`,
     course.id,
   );
-  if (options.skipKnownModules && options.outDir) {
+  if ((options.skipKnownModules || options.useCourseZip) && options.outDir) {
     existingAudit = await loadCourseAudit(options.outDir, courseFolder);
     if (!existingAudit) {
       const legacyCourseFolder = sanitizeSegment(resolvedCourse.fullname, { fallback: `course-${course.id}` });
       if (legacyCourseFolder !== courseFolder) {
         existingAudit = await loadCourseAudit(options.outDir, legacyCourseFolder);
       }
+    }
+  }
+
+  // Smart incremental threshold for Course Bulk ZIP:
+  // Use downloadcontent.php on first sync (!existingAudit), force sync, or when >= 3 static modules are new/missing.
+  // On incremental syncs with 0–2 new modules, skip pulling the whole course ZIP to save bandwidth & server load.
+  let courseZip: ParsedMoodleCourseZip | undefined;
+  if (options.useCourseZip && expandActivities && downloadContent && typeof client.downloadCourseZip === 'function') {
+    let shouldFetchCourseZip = Boolean(options.force || !existingAudit);
+    let pendingStaticCount = 0;
+    if (!shouldFetchCourseZip && existingAudit) {
+      const auditKeys = Object.keys(existingAudit.items).filter((k) => existingAudit!.items[k]?.status !== 'failed');
+      for (const mod of modules) {
+        if (!STATIC_SKIPPABLE_MODULES.has(mod.module)) continue;
+        const exactKey = `course:${course.id}:${mod.module}:${mod.id}`;
+        const prefixKey = `${exactKey}:`;
+        const hasKnown = auditKeys.some((k) => k === exactKey || k.startsWith(prefixKey));
+        if (!hasKnown) pendingStaticCount += 1;
+      }
+      shouldFetchCourseZip = pendingStaticCount >= 3;
+    }
+    if (shouldFetchCourseZip) {
+      const zipBuf = await client.downloadCourseZip(downloadContent.url, signal).catch(() => null);
+      if (zipBuf) {
+        try {
+          courseZip = parseMoodleCourseZip(parseZipBuffer(zipBuf));
+          client.logger.info('scan', 'course.zip-loaded', {
+            courseId: course.id,
+            modulesInZip: courseZip.byCmid.size,
+            filesInZip: courseZip.totalFiles,
+          });
+        } catch (err) {
+          warnings.push(
+            `Could not parse Moodle course ZIP for "${course.fullname}" (falling back to normal sync): ${(err as Error).message}`,
+          );
+        }
+      }
+    } else {
+      client.logger.info('scan', 'course.zip-skipped-incremental', {
+        courseId: course.id,
+        pendingStaticCount,
+        threshold: 3,
+      });
     }
   }
   const currentFormatSig = computeFormatSignature(naming, linkFormat, cleanup);
@@ -1079,7 +1108,7 @@ export async function scanCourse(
 
   const useLongPaths = process.platform === 'win32';
   const tryRehydrateKnownModule = async (mod: DiscoveredModule): Promise<ArchiveItem[] | null> => {
-    if (!existingAudit || !options.outDir || !STATIC_SKIPPABLE_MODULES.has(mod.module)) return null;
+    if (!options.skipKnownModules || !existingAudit || !options.outDir || !STATIC_SKIPPABLE_MODULES.has(mod.module)) return null;
     // If linkFormat changed (url <-> html), re-expand url modules so they upgrade to the new format cleanly.
     if (mod.module === 'url' && linkFormatChangedSinceAudit) return null;
     const exactKey = `course:${course.id}:${mod.module}:${mod.id}`;

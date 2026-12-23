@@ -3810,3 +3810,96 @@ test('least-request folder ZIP & 3-way parity: Folder ZIP, Course ZIP, and norma
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('smart incremental Course Bulk-ZIP threshold & per-sync request telemetry in .audits/requests.json', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-inc-zip-'));
+  const stageDir = path.join(tmpDir, 'stage');
+  const outDir = path.join(tmpDir, 'out');
+  const zipPath = path.join(tmpDir, 'course-99.zip');
+
+  await fs.mkdir(path.join(stageDir, 'File_One_991', 'content'), { recursive: true });
+  await fs.writeFile(path.join(stageDir, 'File_One_991', 'content', 'One.pdf'), '%PDF-1.4 one', 'utf8');
+  await createCleanZipFile(stageDir, zipPath);
+  const zipBuf = await fs.readFile(zipPath);
+
+  let courseZipHits = 0;
+  const mock = http.createServer((req, res) => {
+    const u = req.url || '';
+    if (u.includes('/course/view.php')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <html><body>
+          <script>M.cfg = {"sesskey":"inckey"};</script>
+          <a href="/course/downloadcontent.php?contextid=990">Download course content</a>
+          <h1>Incremental ZIP Course</h1>
+          <li class="section" data-sectionid="1" data-section="1">
+            <div class="course-section-header"><span class="sectionname">Week 1</span></div>
+            <ul class="section">
+              <li class="activity modtype_resource" data-id="991">
+                <a class="aalink" href="/mod/resource/view.php?id=991"><span class="instancename">One</span></a>
+              </li>
+            </ul>
+          </li>
+        </body></html>
+      `);
+      return;
+    }
+    if (u.includes('/course/downloadcontent.php')) {
+      courseZipHits += 1;
+      res.writeHead(200, { 'Content-Type': 'application/zip' });
+      res.end(zipBuf);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', resolve));
+  const addr = mock.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+  try {
+    const course = { id: 99, fullname: 'Incremental ZIP Course', viewUrl: `${baseUrl}/course/view.php?id=99` };
+
+    // 1. First sync (no existing audit): uses Course Bulk ZIP (1 hit)
+    const c1 = new MoodleClient({ baseUrl });
+    const s1 = await scanCourse(c1, course, { expandActivities: true, outDir, useCourseZip: true });
+    const sum1 = await syncCourses(c1, [s1], { outDir, useCourseZip: true });
+    assert.equal(courseZipHits, 1, 'First sync should use Course Bulk ZIP');
+    assert.equal(sum1.courseZipsUsed, 1);
+
+    // Record run telemetry into .audits/requests.json and verify runs[] persistence.
+    await addRequestHistoryDelta(outDir, c1.stats, 7, new Date(), {
+      action: 'sync',
+      courses: 1,
+      force: false,
+      bulkZip: true,
+      courseZipsUsed: sum1.courseZipsUsed,
+      folderZipsUsed: sum1.folderZipsUsed,
+      downloaded: sum1.downloaded,
+      skipped: sum1.skipped,
+    });
+    const hist = await loadRequestHistory(outDir, 7);
+    assert.equal(hist.file.runs?.length, 1);
+    assert.equal(hist.file.runs?.[0]?.action, 'sync');
+    assert.equal(hist.file.runs?.[0]?.courseZipsUsed, 1);
+    assert.ok((hist.file.runs?.[0]?.total ?? 0) >= 2);
+
+    // 2. Incremental re-sync (0 new files): skips Course Bulk ZIP completely (0 hits!)
+    courseZipHits = 0;
+    const c2 = new MoodleClient({ baseUrl });
+    const s2 = await scanCourse(c2, course, { expandActivities: true, outDir, useCourseZip: true, skipKnownModules: true });
+    const sum2 = await syncCourses(c2, [s2], { outDir, useCourseZip: true });
+    assert.equal(courseZipHits, 0, 'Incremental sync with 0 new files must skip Course Bulk ZIP');
+    assert.equal(sum2.courseZipsUsed, 0);
+
+    // 3. Force re-sync: allows Course Bulk ZIP again (1 hit)
+    courseZipHits = 0;
+    const c3 = new MoodleClient({ baseUrl });
+    const s3 = await scanCourse(c3, course, { expandActivities: true, outDir, useCourseZip: true, force: true });
+    await syncCourses(c3, [s3], { outDir, useCourseZip: true, force: true });
+    assert.equal(courseZipHits, 1, 'Force sync should allow Course Bulk ZIP');
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -20,6 +20,7 @@ import {
 import {
   DEFAULT_REQUEST_WINDOW_DAYS,
   addRequestHistoryDelta,
+  getRequestHistoryPath,
   loadManifest,
   loadRequestHistory,
   loadSavedPreferences,
@@ -1225,6 +1226,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         state.syncing = true;
         const controller = new AbortController();
         state.abortController = controller;
+        const syncReqBefore = { ...state.client.stats };
 
         let summary: SyncSummary;
         try {
@@ -1254,6 +1256,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
                     outDir: state.outDir,
                     skipKnownModules: Boolean(body.skipKnownModules),
                     useCourseZip: body.useCourseZip !== false,
+                    force: Boolean(body.force),
                     linkFormat: state.linkFormat,
                     includeHtmlSnapshots: state.includeHtmlSnapshots,
                     naming: state.naming,
@@ -1336,7 +1339,43 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           state.abortController = null;
         }
 
+        const syncReqAfter = state.client.stats;
+        const totalRunReqs = {
+          get: Math.max(0, syncReqAfter.get - syncReqBefore.get),
+          post: Math.max(0, syncReqAfter.post - syncReqBefore.post),
+          total: Math.max(0, syncReqAfter.total - syncReqBefore.total),
+        };
+        summary.requestsUsed = totalRunReqs;
         state.lastSummary = summary;
+        // Persist this individual sync run's exact request total into .audits/requests.json (runs[]) for reliable comparisons.
+        if (totalRunReqs.total > 0 || summary.courses.length > 0) {
+          await addRequestHistoryDelta(
+            state.outDir,
+            { get: 0, post: 0, total: 0 },
+            state.requestWindowDays,
+            new Date(),
+            {
+              action: 'sync',
+              courses: summary.courses.length,
+              force: Boolean(body.force),
+              skipKnown: Boolean(body.skipKnownModules),
+              bulkZip: body.useCourseZip !== false,
+              courseZipsUsed: summary.courseZipsUsed ?? 0,
+              folderZipsUsed: summary.folderZipsUsed ?? 0,
+              downloaded: summary.downloaded,
+              skipped: summary.skipped,
+            },
+          ).catch(() => undefined);
+          // Overwrite the just-appended run entry's get/post/total with exact totalRunReqs without double-counting daily buckets.
+          const { file: reqFile } = await loadRequestHistory(state.outDir, state.requestWindowDays);
+          if (reqFile.runs && reqFile.runs.length > 0) {
+            const last = reqFile.runs[reqFile.runs.length - 1]!;
+            last.get = totalRunReqs.get;
+            last.post = totalRunReqs.post;
+            last.total = totalRunReqs.total;
+            await fs.writeFile(getRequestHistoryPath(state.outDir), `${JSON.stringify(reqFile, null, 2)}\n`, 'utf8').catch(() => undefined);
+          }
+        }
         for (const grp of summary.duplicateGroups) {
           pushLog(
             state,
@@ -1346,6 +1385,10 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           );
         }
         const newSaved = Math.max(0, summary.downloaded - summary.updated);
+        const zipNote =
+          (summary.courseZipsUsed ?? 0) > 0 || (summary.folderZipsUsed ?? 0) > 0
+            ? `, ${summary.courseZipsUsed ?? 0} course ZIP(s) / ${summary.folderZipsUsed ?? 0} folder ZIP(s)`
+            : '';
         const extraParts = [
           summary.updated > 0 ? `${summary.updated} updated` : '',
           summary.migrated > 0 ? `${summary.migrated} upgraded/renamed` : '',
@@ -1359,7 +1402,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           state,
           summary.failed > 0 ? 'warn' : 'ok',
           'sync',
-          `Done in ${(summary.durationMs / 1000).toFixed(1)}s — ${newSaved} new${extraParts ? `, ${extraParts}` : ''}, ${summary.skipped} skipped, ${summary.failed} failed.`,
+          `Done in ${(summary.durationMs / 1000).toFixed(1)}s — ${newSaved} new${extraParts ? `, ${extraParts}` : ''}, ${summary.skipped} skipped, ${summary.failed} failed · ${totalRunReqs.total} HTTP req(s) (${totalRunReqs.get} GET, ${totalRunReqs.post} POST${zipNote}).`,
         );
         broadcastEvent(state, 'done', summary);
         sendJson(res, 200, summary);

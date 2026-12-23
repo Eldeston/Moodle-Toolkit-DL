@@ -488,6 +488,7 @@ export async function syncCourses(
   options: SyncOptions,
 ): Promise<SyncSummary> {
   const startedAt = Date.now();
+  const reqStart = client.stats ? { ...client.stats } : { get: 0, post: 0, total: 0 };
   const dryRun = Boolean(options.dryRun);
   const concurrency = Math.max(1, Math.min(24, options.concurrency ?? 5));
   const maxFileSizeBytes =
@@ -527,18 +528,27 @@ export async function syncCourses(
     { folder: string; previousFolders: Set<string>; file: CourseAuditFile; prevSig?: string }
   >();
   const courseZips = new Map<number, ParsedMoodleCourseZip>();
+  let courseZipsUsed = 0;
+  let folderZipsUsed = 0;
 
   for (const scan of scans) {
     syncedCourseIds.add(scan.course.id);
     if (scan.courseZip) {
       courseZips.set(scan.course.id, scan.courseZip as ParsedMoodleCourseZip);
+      courseZipsUsed += 1;
     } else if (!dryRun && options.useCourseZip && scan.downloadContentUrl && typeof client.downloadCourseZip === 'function') {
-      const zipBuf = await client.downloadCourseZip(scan.downloadContentUrl, options.signal).catch(() => null);
-      if (zipBuf) {
-        try {
-          courseZips.set(scan.course.id, parseMoodleCourseZip(parseZipBuffer(zipBuf)));
-        } catch {
-          // Fall back seamlessly to normal individual file downloads.
+      const pendingFiles = scan.items.filter(
+        (it) => it.kind === 'file' && (options.force || !manifest.entries[it.key]),
+      ).length;
+      if (options.force || pendingFiles >= 3) {
+        const zipBuf = await client.downloadCourseZip(scan.downloadContentUrl, options.signal).catch(() => null);
+        if (zipBuf) {
+          try {
+            courseZips.set(scan.course.id, parseMoodleCourseZip(parseZipBuffer(zipBuf)));
+            courseZipsUsed += 1;
+          } catch {
+            // Fall back seamlessly to normal individual file downloads.
+          }
         }
       }
     }
@@ -693,7 +703,12 @@ export async function syncCourses(
     if (!pending) {
       pending = client
         .downloadFolderZip(moduleId, options.signal)
-        .then((buf) => (buf ? parseMoodleFolderZip(parseZipBuffer(buf)) : null))
+        .then((buf) => {
+          if (!buf) return null;
+          const parsed = parseMoodleFolderZip(parseZipBuffer(buf));
+          folderZipsUsed += 1;
+          return parsed;
+        })
         .catch(() => null);
       folderZipPromises.set(fKey, pending);
     }
@@ -1838,6 +1853,13 @@ export async function syncCourses(
     await saveCourseAudit(options.outDir, folder, file);
   }
 
+  const reqEnd = client.stats ? { ...client.stats } : reqStart;
+  const requestsUsed = {
+    get: Math.max(0, reqEnd.get - reqStart.get),
+    post: Math.max(0, reqEnd.post - reqStart.post),
+    total: Math.max(0, reqEnd.total - reqStart.total),
+  };
+
   client.logger.info('sync', 'sync.complete', {
     durationMs: Date.now() - startedAt,
     downloaded,
@@ -1850,6 +1872,9 @@ export async function syncCourses(
     skipped,
     failed,
     bytesWritten,
+    courseZipsUsed,
+    folderZipsUsed,
+    requestsUsed,
     duplicateGroups: duplicateGroups.length,
     indexesWritten: indexes.length,
     aborted: Boolean(options.signal?.aborted),
@@ -1877,6 +1902,9 @@ export async function syncCourses(
     failed,
     bytesWritten,
     duplicateGroups,
+    courseZipsUsed,
+    folderZipsUsed,
+    requestsUsed,
     errors,
     durationMs: Date.now() - startedAt,
   };

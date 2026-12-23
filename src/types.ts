@@ -290,6 +290,12 @@ export interface SyncSummary {
   bytesWritten: number;
   /** Per-course summary of detected duplicate groups showing which canonical file was kept. */
   duplicateGroups: DuplicateGroupReport[];
+  /** Number of Course Bulk-ZIP downloads (downloadcontent.php) used in this sync. */
+  courseZipsUsed?: number;
+  /** Number of Folder Bulk-ZIP downloads (download_folder.php) used in this sync. */
+  folderZipsUsed?: number;
+  /** Exact HTTP request delta issued during this sync run (excluding prior session requests). */
+  requestsUsed?: { get: number; post: number; total: number };
   errors: Array<{ key: string; title: string; url?: string; error: string }>;
   durationMs: number;
 }

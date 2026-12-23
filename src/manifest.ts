@@ -211,10 +211,28 @@ export interface DailyRequestBucket {
   total: number;
 }
 
+export interface SyncRunRequestRecord {
+  at: string;
+  action: 'sync' | 'dry-run' | 'courses' | 'probe';
+  courses: number;
+  get: number;
+  post: number;
+  total: number;
+  force?: boolean;
+  skipKnown?: boolean;
+  bulkZip?: boolean;
+  courseZipsUsed?: number;
+  folderZipsUsed?: number;
+  downloaded?: number;
+  skipped?: number;
+}
+
 export interface RequestHistoryFile {
   version: 1;
   windowDays: number;
   buckets: Record<string, DailyRequestBucket>; // keyed by YYYY-MM-DD (UTC)
+  /** Recent per-run request totals (capped at last 30 runs; zero secrets/URLs) for performance comparison. */
+  runs?: SyncRunRequestRecord[];
 }
 
 function utcDateKey(date: Date = new Date()): string {
@@ -263,6 +281,7 @@ export async function loadRequestHistory(
   now: Date = new Date(),
 ): Promise<{ file: RequestHistoryFile; rollingTotal: DailyRequestBucket }> {
   let buckets: Record<string, DailyRequestBucket> = {};
+  let runs: SyncRunRequestRecord[] = [];
   try {
     const raw = await readFileWithLegacyFallback(
       getRequestHistoryPath(outDir),
@@ -272,22 +291,26 @@ export async function loadRequestHistory(
     if (parsed && parsed.buckets && typeof parsed.buckets === 'object') {
       buckets = pruneBuckets(parsed.buckets, windowDays, now);
     }
+    if (Array.isArray(parsed?.runs)) {
+      runs = parsed.runs.slice(-30);
+    }
   } catch {
     // Missing or unreadable history file — start clean.
   }
-  const file: RequestHistoryFile = { version: 1, windowDays, buckets };
+  const file: RequestHistoryFile = { version: 1, windowDays, buckets, ...(runs.length > 0 ? { runs } : {}) };
   return { file, rollingTotal: sumRequestBuckets(buckets) };
 }
 
 /**
  * Merge a session delta into today's UTC bucket, prune entries older than windowDays,
- * and write atomically. Never stores credentials, cookies, or URLs.
+ * optionally append a per-run telemetry entry, and write atomically. Never stores credentials, cookies, or URLs.
  */
 export async function addRequestHistoryDelta(
   outDir: string,
   delta: DailyRequestBucket,
   windowDays = DEFAULT_REQUEST_WINDOW_DAYS,
   now: Date = new Date(),
+  runRecord?: Omit<SyncRunRequestRecord, 'at' | 'get' | 'post' | 'total'>,
 ): Promise<DailyRequestBucket> {
   const { file } = await loadRequestHistory(outDir, windowDays, now);
   const key = utcDateKey(now);
@@ -297,6 +320,17 @@ export async function addRequestHistoryDelta(
     post: prev.post + Math.max(0, delta.post),
     total: prev.total + Math.max(0, delta.total),
   };
+  if (runRecord) {
+    const nextRuns = Array.isArray(file.runs) ? [...file.runs] : [];
+    nextRuns.push({
+      at: now.toISOString(),
+      ...runRecord,
+      get: Math.max(0, delta.get),
+      post: Math.max(0, delta.post),
+      total: Math.max(0, delta.total),
+    });
+    file.runs = nextRuns.slice(-30);
+  }
   const targetPath = getRequestHistoryPath(outDir);
   await fs.mkdir(path.dirname(targetPath), { recursive: true });
   const tmpPath = `${targetPath}.tmp`;

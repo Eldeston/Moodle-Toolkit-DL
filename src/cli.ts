@@ -847,9 +847,15 @@ async function main(): Promise<void> {
       for (const c of courses) {
         console.log(`[${c.id}] ${c.fullname}${c.category ? ` (${c.category})` : ''}`);
       }
-      const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
+      const rolling = await addRequestHistoryDelta(
+        args.outDir,
+        client.stats,
+        DEFAULT_REQUEST_WINDOW_DAYS,
+        new Date(),
+        { action: 'courses', courses: courses.length },
+      );
       console.log(
-        `Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
+        `Requests sent (this run): ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
       );
       if (logger.filePath) console.log(`Log file: ${logger.filePath}`);
       return;
@@ -917,6 +923,7 @@ async function main(): Promise<void> {
           outDir: args.outDir,
           skipKnownModules: args.skipKnown,
           useCourseZip: !isDryRun && args.useCourseZip,
+          force: args.force,
           linkFormat: args.linkFormat,
           includeHtmlSnapshots: args.includeHtmlSnapshots,
           naming: args.naming,
@@ -1032,9 +1039,29 @@ async function main(): Promise<void> {
           );
         }
       }
-      const rolling = await addRequestHistoryDelta(args.outDir, client.stats, DEFAULT_REQUEST_WINDOW_DAYS);
+      const rolling = await addRequestHistoryDelta(
+        args.outDir,
+        client.stats,
+        DEFAULT_REQUEST_WINDOW_DAYS,
+        new Date(),
+        {
+          action: isDryRun ? 'dry-run' : 'sync',
+          courses: summary.courses.length,
+          force: args.force,
+          skipKnown: args.skipKnown,
+          bulkZip: !isDryRun && args.useCourseZip,
+          courseZipsUsed: summary.courseZipsUsed ?? 0,
+          folderZipsUsed: summary.folderZipsUsed ?? 0,
+          downloaded: summary.downloaded,
+          skipped: summary.skipped,
+        },
+      );
+      const zipInfo =
+        !isDryRun && ((summary.courseZipsUsed ?? 0) > 0 || (summary.folderZipsUsed ?? 0) > 0)
+          ? ` | ZIPs: ${summary.courseZipsUsed ?? 0} course, ${summary.folderZipsUsed ?? 0} folder`
+          : '';
       console.log(
-        `Requests sent: ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total) | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
+        `Requests sent (this run): ${client.stats.get} GET, ${client.stats.post} POST (${client.stats.total} total)${zipInfo} | ${DEFAULT_REQUEST_WINDOW_DAYS}d rolling: ${rolling.total}`,
       );
       if (logger.filePath) console.log(`Log file: ${logger.filePath}`);
       if (summary.failed > 0) process.exitCode = 1;

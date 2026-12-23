@@ -7,6 +7,14 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.0.24] — 2026-12-23
+### Added
+- **Smart Incremental Threshold for Course Bulk ZIP (`src/scanner.ts`, `src/downloader.ts`):**
+  - Course Bulk ZIP (`downloadcontent.php`) now triggers on first sync, `--force`, or when **`>= 3`** static modules/files are new or missing — automatically skipping full course ZIP downloads during routine incremental syncs with 0–2 new items.
+- **Per-Sync Request Telemetry (`src/manifest.ts`, `src/downloader.ts`, `src/server.ts`, `src/cli.ts`):**
+  - Records each individual run's exact request delta (`get`, `post`, `total`), `courseZipsUsed`, `folderZipsUsed`, `force`, `skipKnown`, and `bulkZip` inside `.audits/requests.json` (`runs[]`, last 30 runs, zero secrets/URLs) and prints per-run totals in CLI & GUI console logs for reliable performance comparisons.
+- Added offline test #55 → **55/55**.
+
 ## [1.0.23] — 2026-12-23
 ### Added
 - **Least-Request Folder Bulk-ZIP Support (`src/moodle-zip.ts`, `src/client.ts`, `src/downloader.ts`):**
