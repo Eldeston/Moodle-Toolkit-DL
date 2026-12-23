@@ -3,11 +3,11 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { cleanExistingArchive, purgeArchivedCourses } from './cleanup.js';
-import { MoodleClient, normalizeBaseUrl, type RequestStats } from './client.js';
-import { CookieJar } from './cookies.js';
-import { syncCourses } from './downloader.js';
-import { parseEnvContent, readEnvConfig, type EnvConfig } from './env.js';
+import { cleanExistingArchive, purgeArchivedCourses } from './archive/cleanup.js';
+import { MoodleClient, normalizeBaseUrl, type RequestStats } from './moodle/client.js';
+import { CookieJar } from './moodle/cookies.js';
+import { syncCourses } from './archive/downloader.js';
+import { parseEnvContent, readEnvConfig, type EnvConfig } from './core/env.js';
 import {
   DEFAULT_LOG_FILES,
   DEFAULT_LOG_LEVEL,
@@ -16,7 +16,7 @@ import {
   createRunLogger,
   type RunLogLevel,
   type RunLogger,
-} from './logger.js';
+} from './core/logger.js';
 import {
   DEFAULT_REQUEST_WINDOW_DAYS,
   addRequestHistoryDelta,
@@ -27,7 +27,7 @@ import {
   loadSiteProbeCache,
   savePreferences,
   saveSiteProbeCache,
-} from './manifest.js';
+} from './archive/manifest.js';
 import {
   DEFAULT_CLEANUP_SETTINGS,
   DEFAULT_CONTENT_FILTERS,
@@ -37,8 +37,8 @@ import {
   resolveContentFilters,
   resolveNamingSettings,
   suggestShortCourseAlias,
-} from './naming.js';
-import { isPathInside } from './paths.js';
+} from './archive/naming.js';
+import { isPathInside } from './core/paths.js';
 import {
   deleteProfile,
   detectFlatArchive,
@@ -48,9 +48,9 @@ import {
   saveProfilesRegistry,
   upsertProfile,
   type SiteProfile,
-} from './profiles.js';
-import { scanCourse } from './scanner.js';
-import { DEFAULT_ZIP_NAME_TEMPLATE, formatZipFilename, streamCleanZipArchive } from './zip.js';
+} from './archive/profiles.js';
+import { scanCourse } from './moodle/scanner.js';
+import { DEFAULT_ZIP_NAME_TEMPLATE, formatZipFilename, streamCleanZipArchive } from './archive/zip.js';
 import type {
   CleanupSettings,
   ContentFilters,
@@ -60,7 +60,7 @@ import type {
   NamingSettings,
   SiteProbe,
   SyncSummary,
-} from './types.js';
+} from './core/types.js';
 
 export type LogLevel = 'info' | 'ok' | 'warn' | 'error';
 

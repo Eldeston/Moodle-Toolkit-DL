@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { applyMarkdownCleanup } from './html.js';
+import { applyMarkdownCleanup } from '../moodle/html.js';
 import {
   AUDITS_DIRNAME,
   COURSE_AUDIT_FILENAME,
@@ -35,9 +35,9 @@ import {
   trimStemAtWordBoundary,
 } from './naming.js';
 import { ROOT_INDEX_FILENAME, indexFileName, markdownRelativeLink } from './obsidian.js';
-import { isPathInside, joinRelativePath, sanitizeSegment, toFsPath, toLongFsPath } from './paths.js';
-import { scanCourseFromRawHtml } from './scanner.js';
-import type { CleanupSettings, DuplicateGroupReport, NamingSettings, NamingVerbosity } from './types.js';
+import { isPathInside, joinRelativePath, sanitizeSegment, toFsPath, toLongFsPath } from '../core/paths.js';
+import { scanCourseFromRawHtml } from '../moodle/scanner.js';
+import type { CleanupSettings, DuplicateGroupReport, NamingSettings, NamingVerbosity } from '../core/types.js';
 
 export interface CleanupRiskItem {
   setting: keyof CleanupSettings | 'cleanHumanNoise' | 'verbosity' | 'shortenWeekLabels';

@@ -1,5 +1,5 @@
 import { normalizeBaseUrl } from './client.js';
-import type { CourseSummary } from './types.js';
+import type { CourseSummary } from '../core/types.js';
 
 export interface MobileSiteInfo {
   userid: number;

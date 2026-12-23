@@ -48,6 +48,7 @@ import {
   getManifestPath,
   getRawHtmlDir,
   getRequestHistoryPath,
+  getSafeDefaultSettings,
   getSettingsPath,
   htmlToMarkdown,
   indexFileName,
@@ -315,7 +316,7 @@ test('server: serves GUI HTML and JSON API endpoints on loopback', async () => {
     const htmlRes = await fetch(srv.url);
     assert.equal(htmlRes.status, 200);
     const html = await htmlRes.text();
-    assert.match(html, /Moodle Archiver/);
+    assert.match(html, /The Swartz System/);
 
     const statusRes = await fetch(`${srv.url}/api/status`);
     assert.equal(statusRes.status, 200);
@@ -3938,4 +3939,23 @@ test('smart incremental Course Bulk-ZIP threshold & per-sync request telemetry i
     await new Promise<void>((resolve) => mock.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('safe defaults: getSafeDefaultSettings enforces zero-loss naming/cleanup and least-request sync options', () => {
+  const safe = getSafeDefaultSettings({ '29': 'AI4C' });
+  assert.equal(safe.naming.verbosity, 'full');
+  assert.equal(safe.naming.cleanHumanNoise, false);
+  assert.equal(safe.naming.shortenWeekLabels, false);
+  assert.equal(safe.naming.folderTemplate, '');
+  assert.equal(safe.naming.customTemplate, '');
+  assert.deepEqual(safe.naming.courseAliases, { '29': 'AI4C' });
+  assert.equal(safe.cleanup.markDuplicates, true);
+  assert.equal(safe.cleanup.dedupeFiles, false);
+  assert.equal(safe.cleanup.dedupeSectionLabels, false);
+  assert.equal(safe.cleanup.cleanMarkdownBody, false);
+  assert.equal(safe.skipKnownModules, true);
+  assert.equal(safe.useCourseZip, true);
+  assert.equal(safe.concurrency, 3);
+  assert.equal(safe.force, false);
+  assert.equal(safe.maxFileSizeMb, 0);
 });

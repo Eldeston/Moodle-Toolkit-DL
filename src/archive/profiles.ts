@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { normalizeBaseUrl } from './client.js';
+import { normalizeBaseUrl } from '../moodle/client.js';
 import {
   AUDITS_DIRNAME,
   COURSE_AUDIT_FILENAME,
@@ -14,7 +14,7 @@ import {
   saveManifest,
 } from './manifest.js';
 import { ROOT_INDEX_FILENAME } from './obsidian.js';
-import { isPathInside, sanitizeSegment, toLongFsPath } from './paths.js';
+import { isPathInside, sanitizeSegment, toLongFsPath } from '../core/paths.js';
 
 export const PROFILES_FILENAME = '.moodle-archiver-profiles.json';
 

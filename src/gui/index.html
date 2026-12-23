@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Moodle Archiver</title>
+  <title>The Swartz System — Moodle Learning Materials Organizer</title>
   <style>
     :root {
       color-scheme: dark;
@@ -436,8 +436,8 @@
   <!-- Confirmation Gate Before Entering the Dashboard -->
   <div id="confirm-gate" class="gate-backdrop" role="dialog" aria-modal="true" aria-labelledby="gate-title">
     <div class="gate-card">
-      <h2 id="gate-title">Before You Start</h2>
-      <p>Moodle Archiver is a local backup utility for courses you already have access to.</p>
+      <h2 id="gate-title">The Swartz System — Before You Start</h2>
+      <p>The Swartz System is a local, student-first toolkit for organizing your own Moodle learning materials into clean Obsidian vaults.</p>
       <ul>
         <li><strong>Live requests:</strong> <em>Probe</em>, <em>Sign In</em>, <em>Dry-Run</em>, and <em>Sync</em> send standard HTTP requests to your Moodle server. Use <strong>Skip known</strong> or <strong>Fast dry-run</strong> and modest concurrency (3–5) to stay gentle on the server.</li>
         <li><strong>Local &amp; private:</strong> Runs strictly on <code>127.0.0.1</code>. Passwords stay in memory; downloaded files and settings stay on your disk.</li>
@@ -455,8 +455,8 @@
 
   <header>
     <div>
-      <h1>Moodle Archiver</h1>
-      <p>Local-only dashboard · Layered naming · AJAX + DOM + optional Mobile API</p>
+      <h1>The Swartz System</h1>
+      <p>Student-first Moodle learning-materials organizer · Multi-site · Bulk ZIP · Obsidian-ready</p>
     </div>
     <div class="header-right">
       <span id="req-pill" class="pill" title="Live count of ALL HTTP requests (GET + POST + redirect hops) in this session plus a rolling 7-day total (personal pacing assumption — Moodle has no built-in default quota). Colors watch session/7d total: amber at 50+, red at 150+.">0 GET · 0 POST (0 total) · 7d: 0</span>
@@ -584,7 +584,7 @@
       <section id="step-settings" class="card">
         <h2>
           <span><span class="step-num">4</span>Download &amp; Naming Settings</span>
-          <button id="reset-naming-btn" class="ghost" title="Reset all naming rules and content filters back to their defaults">Reset Defaults</button>
+          <button id="reset-naming-btn" class="ghost" title="Reset to the safest zero-loss, lowest-request defaults (Full titles, read-only duplicate badges, Skip known ON, Bulk ZIP ON, polite concurrency 3, Force OFF)">Reset to Safe Defaults</button>
         </h2>
 
         <div class="grid-2">
@@ -1193,7 +1193,9 @@
         courseLabelMode: 'fullname',
         customCourseLabel: '',
         separator: ' - ',
+        folderTemplate: '',
         customTemplate: '',
+        courseAliases: courseAliasesMap,
         cleanHumanNoise: false,
         shortenWeekLabels: false,
       });
@@ -1205,10 +1207,22 @@
         dedupeFiles: false,
         dedupeSectionLabels: false,
       });
+      $('link-format').value = 'url';
+      $('html-snapshots').checked = false;
+      $('concurrency').value = '3';
+      $('max-file-mb').value = '0';
+      $('skip-known').checked = true;
+      $('use-course-zip').checked = true;
+      $('force-sync').checked = false;
       const allOn = {};
       for (const [k] of FILTER_LABELS) allOn[k] = true;
       renderFilterGrid(allOn);
       refreshNamingPreview();
+      const msg = $('cleanup-local-msg');
+      if (msg) {
+        msg.textContent = 'Applied Safe Defaults: zero-loss Full naming, read-only duplicate badges, Skip known ON, Bulk ZIP ON, concurrency 3.';
+        msg.className = 'msg ok';
+      }
     });
 
     function getFilteredPreviewItems() {

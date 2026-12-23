@@ -10,7 +10,7 @@ import {
   SETTINGS_FILENAME,
   SITE_CACHE_FILENAME,
 } from './manifest.js';
-import { isPathInside, sanitizeSegment, stripLongPathPrefix, toLongFsPath } from './paths.js';
+import { isPathInside, sanitizeSegment, stripLongPathPrefix, toLongFsPath } from '../core/paths.js';
 
 export const DEFAULT_ZIP_NAME_TEMPLATE = 'Moodle-Archive-{date}';
 

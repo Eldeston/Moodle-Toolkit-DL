@@ -12,10 +12,10 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
 ├── package.json / tsconfig.json     # Node.js >=22 + TypeScript + pnpm
 ├── pnpm-workspace.yaml              # Allows esbuild build script for tsx
 ├── src/                             # Core TS library, CLI, HTTP/SSE server & GUI HTML
-│   ├── client.ts, cookies.ts, env.ts, mobile.ts, naming.ts, obsidian.ts
-│   ├── profiles.ts, scanner.ts, downloader.ts, manifest.ts, paths.ts, html.ts
-│   ├── types.ts, cli.ts, server.ts, index.ts
-│   └── gui/index.html               # Local single-page web GUI (zero external CDNs)
+│   ├── index.ts, cli.ts, server.ts, gui/index.html
+│   ├── core/                        # types.ts, paths.ts, env.ts, logger.ts
+│   ├── moodle/                      # cookies.ts, client.ts, mobile.ts, html.ts, scanner.ts, moodle-zip.ts
+│   └── archive/                     # naming.ts, obsidian.ts, manifest.ts, profiles.ts, downloader.ts, cleanup.ts, zip.ts
 ├── docs/ARCHITECTURE.md             # Technical architecture & security reference
 ├── test/core.test.ts                # Native node:test suite
 ├── .venv/                           # Python 3.13 venv (editable pointer -> modules/moodle-dl)
@@ -66,14 +66,14 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
   - On Windows PowerShell 5.1, prefer short scratch `.mjs`/`.py` scripts in `<artifactDir>/scratch/` over complex double-quoted `node -e "..."` / `python -c "..."` one-liners containing backticks or regexes.
 
 ## Versioning Policy
-- Current release: **`v1.0.25`** (see [CHANGELOG.md](CHANGELOG.md)).
+- Current release: **`v1.1.0`** — **The Swartz System** (see [CHANGELOG.md](CHANGELOG.md)).
 - Bump **minor** (`v1.x.0`, e.g., `v1.1.0`) when adding support for a newly discovered Moodle version.
 - Bump **patch** (`v1.0.x`, e.g., `v1.0.1`) for new features, improvements, or bug fixes.
 
 ## Documentation & Verification
 - User guide & strong live-site warnings: [README.md](README.md)
 - Technical architecture, API routes & security model: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
-- Always run offline verification after edits: `pnpm run typecheck`, `pnpm test` (55/55), `pnpm run build`.
+- Always run offline verification after edits: `pnpm run typecheck`, `pnpm test` (56/56), `pnpm run build`.
 
 ## Next Roadmap Ideas
 - [ ] Run first live `dry-run --fast`, full `dry-run`, and `sync` against enrolled courses (with explicit user confirmation first)

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { cleanHeadingTitle, formatMoodleDateShort, htmlToMarkdown } from './html.js';
+import { cleanHeadingTitle, formatMoodleDateShort, htmlToMarkdown } from '../moodle/html.js';
 import {
   fixGluedAcademicPrefixes,
   getVerbosityProfile,
@@ -9,8 +9,8 @@ import {
   resolveNamingSettings,
   trimStemAtWordBoundary,
 } from './naming.js';
-import { joinRelativePath, sanitizeSegment, toFsPath } from './paths.js';
-import type { ArchiveItem, CleanupSettings, CourseScanResult, CourseSectionNode, NamingSettings, NamingVerbosity } from './types.js';
+import { joinRelativePath, sanitizeSegment, toFsPath } from '../core/paths.js';
+import type { ArchiveItem, CleanupSettings, CourseScanResult, CourseSectionNode, NamingSettings, NamingVerbosity } from '../core/types.js';
 
 /** Legacy fixed index name (pre-v1.0.3); removed automatically when a named index is written. */
 export const LEGACY_INDEX_FILENAME = '_Index.md';

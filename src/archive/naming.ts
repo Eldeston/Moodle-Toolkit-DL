@@ -1,5 +1,5 @@
-import { sanitizeSegment } from './paths.js';
-import type { CleanupSettings, ContentFilters, NamingSettings, NamingVerbosity } from './types.js';
+import { sanitizeSegment } from '../core/paths.js';
+import type { CleanupSettings, ContentFilters, NamingSettings, NamingVerbosity } from '../core/types.js';
 
 export const DEFAULT_NAMING_SETTINGS: NamingSettings = {
   fileNameSource: 'site',
@@ -84,6 +84,29 @@ export const DEFAULT_CLEANUP_SETTINGS: CleanupSettings = {
   dedupeFiles: false,
   dedupeSectionLabels: false,
 };
+
+/**
+ * Return the safest, lowest-request default configuration ("Reset to Safe Defaults"):
+ * - Zero information loss (full titles, no destructive dedupe, no text/filename rewrites, all content types on)
+ * - Lowest HTTP request footprint (skipKnownModules ON, Bulk ZIP ON, polite concurrency 3, force OFF)
+ */
+export function getSafeDefaultSettings(preserveCourseAliases?: Record<string, string>) {
+  return {
+    naming: {
+      ...DEFAULT_NAMING_SETTINGS,
+      courseAliases: preserveCourseAliases ? { ...preserveCourseAliases } : {},
+    },
+    cleanup: { ...DEFAULT_CLEANUP_SETTINGS },
+    filters: { ...DEFAULT_CONTENT_FILTERS },
+    linkFormat: 'url' as const,
+    includeHtmlSnapshots: false,
+    concurrency: 3,
+    maxFileSizeMb: 0,
+    skipKnownModules: true,
+    useCourseZip: true,
+    force: false,
+  };
+}
 
 export function resolveCleanupSettings(input?: Partial<CleanupSettings>): CleanupSettings {
   return {

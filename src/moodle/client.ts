@@ -1,8 +1,8 @@
 import * as cheerio from 'cheerio';
 import { CookieJar } from './cookies.js';
-import { NOOP_LOGGER, describeError, redactUrl, type RunLogger } from './logger.js';
-import { cleanLabel } from './paths.js';
-import type { CourseSummary, SiteProbe } from './types.js';
+import { NOOP_LOGGER, describeError, redactUrl, type RunLogger } from '../core/logger.js';
+import { cleanLabel } from '../core/paths.js';
+import type { CourseSummary, SiteProbe } from '../core/types.js';
 
 export interface RequestStats {
   get: number;

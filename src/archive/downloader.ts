@@ -6,9 +6,9 @@ import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
-import { detectAccessWarning, extractPageTitle, isLoginPageHtml, normalizeBaseUrl, type MoodleClient } from './client.js';
-import { normalizeMoodleDate } from './html.js';
-import { describeError, redactUrl } from './logger.js';
+import { detectAccessWarning, extractPageTitle, isLoginPageHtml, normalizeBaseUrl, type MoodleClient } from '../moodle/client.js';
+import { normalizeMoodleDate } from '../moodle/html.js';
+import { describeError, redactUrl } from '../core/logger.js';
 import {
   COURSE_AUDIT_FILENAME,
   computeFormatSignature,
@@ -31,7 +31,7 @@ import {
   parseZipBuffer,
   type ParsedMoodleCourseZip,
   type ParsedMoodleFolderZip,
-} from './moodle-zip.js';
+} from '../moodle/moodle-zip.js';
 import {
   LEGACY_COURSE_SUMMARY_FILENAME,
   LEGACY_INDEX_FILENAME,
@@ -39,9 +39,9 @@ import {
   buildObsidianIndexes,
   writeObsidianIndexes,
 } from './obsidian.js';
-import { LEGACY_UNDERSCORE_CONTENT_FILES } from './scanner.js';
+import { LEGACY_UNDERSCORE_CONTENT_FILES } from '../moodle/scanner.js';
 import { formatLayeredFileName, isCodeOrDataExtension, resolveCleanupSettings, resolveCourseFolderName, resolveNamingSettings } from './naming.js';
-import { ensureUniqueRelativePath, isPathInside, joinRelativePath, safeDecodeSegment, sanitizeSegment, toFsPath, toLongFsPath } from './paths.js';
+import { ensureUniqueRelativePath, isPathInside, joinRelativePath, safeDecodeSegment, sanitizeSegment, toFsPath, toLongFsPath } from '../core/paths.js';
 import type {
   ArchiveItem,
   ArchiveManifest,
@@ -53,7 +53,7 @@ import type {
   NamingSettings,
   SyncOptions,
   SyncSummary,
-} from './types.js';
+} from '../core/types.js';
 
 class FileSizeLimitError extends Error {
   readonly actualBytes: number;

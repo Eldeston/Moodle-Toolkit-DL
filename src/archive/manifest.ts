@@ -9,8 +9,8 @@ import {
   resolveContentFilters,
   resolveNamingSettings,
 } from './naming.js';
-import { isSafeRelativePath, sanitizeSegment, toLongFsPath } from './paths.js';
-import type { ArchiveManifest, CleanupSettings, ContentFilters, ManifestEntry, NamingSettings, SiteProbe } from './types.js';
+import { isSafeRelativePath, sanitizeSegment, toLongFsPath } from '../core/paths.js';
+import type { ArchiveManifest, CleanupSettings, ContentFilters, ManifestEntry, NamingSettings, SiteProbe } from '../core/types.js';
 
 export const AUDITS_DIRNAME = '.audits';
 export const MANIFEST_FILENAME = '.moodle-archiver-manifest.json';

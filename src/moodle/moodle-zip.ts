@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import * as cheerio from 'cheerio';
-import { cleanLabel, isSafeRelativePath, sanitizeSegment, toLongFsPath } from './paths.js';
+import { cleanLabel, isSafeRelativePath, sanitizeSegment, toLongFsPath } from '../core/paths.js';
 
 export interface ZipEntryInfo {
   /** Normalized POSIX path inside the ZIP (never absolute, never contains `..`). */

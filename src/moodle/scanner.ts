@@ -2,7 +2,7 @@ import * as cheerio from 'cheerio';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { detectAccessWarning, isLoginPageHtml, type MoodleClient } from './client.js';
-import { describeError, redactUrl } from './logger.js';
+import { describeError, redactUrl } from '../core/logger.js';
 import {
   computeFormatSignature,
   getRawHtmlDir,
@@ -10,7 +10,7 @@ import {
   saveRawMoodleHtml,
   type CourseAuditEntry,
   type CourseAuditFile,
-} from './manifest.js';
+} from '../archive/manifest.js';
 import {
   detectCourseDownloadContent,
   extractUrlFromZipModule,
@@ -38,8 +38,8 @@ import {
   resolveContentFilters,
   resolveCourseFolderName,
   resolveNamingSettings,
-} from './naming.js';
-import { cleanLabel, joinRelativePath, safeDecodeSegment, sanitizeSegment, toFsPath } from './paths.js';
+} from '../archive/naming.js';
+import { cleanLabel, joinRelativePath, safeDecodeSegment, sanitizeSegment, toFsPath } from '../core/paths.js';
 import type {
   ArchiveItem,
   CleanupSettings,
@@ -50,7 +50,7 @@ import type {
   ModuleKind,
   NamingSettings,
   NotedFormItem,
-} from './types.js';
+} from '../core/types.js';
 
 interface RawStateSection {
   id: number | string;

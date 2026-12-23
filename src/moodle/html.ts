@@ -1,8 +1,8 @@
 import crypto from 'node:crypto';
 import * as cheerio from 'cheerio';
 import TurndownService from 'turndown';
-import { fixGluedAcademicPrefixes, isCodeOrDataExtension } from './naming.js';
-import type { CleanupSettings } from './types.js';
+import { fixGluedAcademicPrefixes, isCodeOrDataExtension } from '../archive/naming.js';
+import type { CleanupSettings } from '../core/types.js';
 
 const turndown = new TurndownService({
   headingStyle: 'atx',

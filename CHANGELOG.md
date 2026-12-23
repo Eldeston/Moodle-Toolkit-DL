@@ -7,6 +7,14 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.1.0] — 2026-12-23
+### Major Release — **The Swartz System**
+Official naming (**The Swartz System** — a student-first Moodle learning-materials organizer), modular folder architecture, Safe Defaults, and full documentation overhaul:
+- **Modular `src/` organization:** Grouped sibling modules cleanly into `src/core/` (`types`, `paths`, `env`, `logger`), `src/moodle/` (`cookies`, `client`, `mobile`, `html`, `scanner`, `moodle-zip`), and `src/archive/` (`naming`, `obsidian`, `manifest`, `profiles`, `downloader`, `cleanup`, `zip`) while keeping `src/index.ts`, `src/cli.ts`, and `src/server.ts` 100% backwards-compatible.
+- **Reset to Safe Defaults (`getSafeDefaultSettings()` & GUI button):** One-click reset to zero-loss, lowest-request defaults (`verbosity: 'full'`, read-only duplicate badges, no destructive dedupe/rewrites, `skipKnownModules: true`, `Bulk ZIP: true`, polite `concurrency: 3`, `force: false`).
+- **Sophisticated Documentation Overhaul:** Rewrote `README.md` and `docs/ARCHITECTURE.md` with architecture diagrams, least-request pipeline breakdown, multi-site isolation, `.audits/` offline replay guide, and security invariants.
+- Added offline test #56 verifying `getSafeDefaultSettings()` → **56/56**.
+
 ## [1.0.25] — 2026-12-23
 ### Added & Fixed
 - **Full Moodle 32-char Course Bulk-ZIP Matching & `mod_url` Extraction (`src/moodle-zip.ts`, `src/scanner.ts`, `src/downloader.ts`):**

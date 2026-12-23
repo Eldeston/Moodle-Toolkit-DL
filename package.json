@@ -1,7 +1,7 @@
 {
   "name": "moodle-toolkit-dl",
-  "version": "1.0.25",
-  "description": "Standalone Node.js/TypeScript Moodle course archiver (AJAX + DOM + optional GUI) designed for Moodle 4.x/4.5+ sites even when Mobile Web Services are disabled.",
+  "version": "1.1.0",
+  "description": "The Swartz System — a student-first Node.js/TypeScript Moodle learning-materials organizer (Multi-Site, Bulk ZIP, Obsidian GFM Vaults, Offline Raw-HTML Replay & Local GUI).",
   "type": "module",
   "license": "MIT",
   "main": "./dist/index.js",

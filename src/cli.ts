@@ -2,11 +2,11 @@
 import path from 'node:path';
 import readline from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
-import { cleanExistingArchive, describeCleanupRisks, purgeArchivedCourses } from './cleanup.js';
-import { MoodleClient } from './client.js';
-import { CookieJar } from './cookies.js';
-import { syncCourses } from './downloader.js';
-import { loadEnvFile, readEnvConfig } from './env.js';
+import { cleanExistingArchive, describeCleanupRisks, purgeArchivedCourses } from './archive/cleanup.js';
+import { MoodleClient } from './moodle/client.js';
+import { CookieJar } from './moodle/cookies.js';
+import { syncCourses } from './archive/downloader.js';
+import { loadEnvFile, readEnvConfig } from './core/env.js';
 import {
   DEFAULT_LOG_FILES,
   DEFAULT_LOG_LEVEL,
@@ -15,15 +15,15 @@ import {
   parseLogLevel,
   type RunLogLevel,
   type RunLogger,
-} from './logger.js';
+} from './core/logger.js';
 import {
   DEFAULT_REQUEST_WINDOW_DAYS,
   addRequestHistoryDelta,
   loadSavedPreferences,
   savePreferences,
-} from './manifest.js';
-import { DEFAULT_CLEANUP_SETTINGS, DEFAULT_CONTENT_FILTERS, DEFAULT_NAMING_SETTINGS, resolveVerbosity } from './naming.js';
-import { formatBytes } from './paths.js';
+} from './archive/manifest.js';
+import { DEFAULT_CLEANUP_SETTINGS, DEFAULT_CONTENT_FILTERS, DEFAULT_NAMING_SETTINGS, resolveVerbosity } from './archive/naming.js';
+import { formatBytes } from './core/paths.js';
 import {
   deleteProfile,
   detectFlatArchive,
@@ -31,11 +31,11 @@ import {
   migrateFlatCoursesToSiteFolder,
   resolveEffectiveSettingsDir,
   upsertProfile,
-} from './profiles.js';
-import { scanCourse } from './scanner.js';
+} from './archive/profiles.js';
+import { scanCourse } from './moodle/scanner.js';
 import { startGuiServer } from './server.js';
-import { DEFAULT_ZIP_NAME_TEMPLATE, createCleanZipFile, formatZipFilename } from './zip.js';
-import type { CleanupSettings, ContentFilters, CourseScanResult, CourseSummary, NamingSettings } from './types.js';
+import { DEFAULT_ZIP_NAME_TEMPLATE, createCleanZipFile, formatZipFilename } from './archive/zip.js';
+import type { CleanupSettings, ContentFilters, CourseScanResult, CourseSummary, NamingSettings } from './core/types.js';
 
 interface ParsedArgs {
   command: string;
@@ -77,7 +77,7 @@ interface ParsedArgs {
 }
 
 function printHelp(): void {
-  console.log(`Moodle Archiver (Node.js / TypeScript)
+  console.log(`The Swartz System (v1.1.0) — Student-First Moodle Learning-Materials Organizer (Node.js / TypeScript)
 
 Usage:
   moodle-archiver <command> [options]
