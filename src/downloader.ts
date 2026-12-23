@@ -1240,10 +1240,16 @@ export async function syncCourses(
         // Hybrid bulk-ZIP optimization (least-request path):
         //  1. Course Bulk ZIP (1 request/course) if available, OR
         //  2. Folder Bulk ZIP (1 request/folder via download_folder.php) when >= 2 files in a mod_folder need downloading.
-        let zipMatch = findFileInMoodleZip(courseZips.get(item.courseId), item.moduleId, [
-          path.posix.basename(item.relativePath),
-          item.title,
-        ]);
+        let zipMatch = findFileInMoodleZip(
+          courseZips.get(item.courseId),
+          item.moduleId,
+          [path.posix.basename(item.relativePath), item.title],
+          {
+            sourceUrl: item.url,
+            moduleTitle: item.moduleFolder || item.title,
+            moduleType: item.moduleType,
+          },
+        );
         if (!zipMatch && item.moduleType === 'folder' && item.moduleId) {
           const folderZip = await getFolderZip(item.courseId, item.moduleId);
           zipMatch = findFileInFolderZip(folderZip ?? undefined, [

@@ -142,8 +142,19 @@ export interface MoodleZipModuleContent {
 export interface ParsedMoodleCourseZip {
   courseTitle?: string;
   courseIndexHtml?: string;
-  /** Map from Moodle course-module ID (`cmid`) to extracted module content. */
+  /** Map from Moodle ID (`cmid` or `contextid` extracted from `_.<id>` / `_<id>`) to module content. */
   byCmid: Map<number, MoodleZipModuleContent>;
+  /** Flat list of all non-index content files across the ZIP for exact filename fallback matching. */
+  allFiles: Array<{
+    cmid?: number;
+    moduleTitle?: string;
+    relPath: string;
+    filename: string;
+    sizeBytes: number;
+    readBuffer: () => Buffer;
+  }>;
+  /** First few raw entry paths in the ZIP (for diagnostic logging if 0 modules matched). */
+  sampleEntries: string[];
   /** Total non-directory files available across all modules. */
   totalFiles: number;
 }
@@ -191,11 +202,18 @@ export function detectCourseDownloadContent(
  */
 export function parseMoodleCourseZip(archive: ParsedZipArchive): ParsedMoodleCourseZip {
   const byCmid = new Map<number, MoodleZipModuleContent>();
+  const allFiles: ParsedMoodleCourseZip['allFiles'] = [];
+  const sampleEntries = archive.entries.filter((e) => !e.isDirectory).slice(0, 8).map((e) => e.name);
   let courseIndexHtml: string | undefined;
   let courseTitle: string | undefined;
   let totalFiles = 0;
 
-  // Detect optional single top-level course wrapper directory (e.g. "Course_Name_123/index.html").
+  // Match Moodle's exported activity folder suffixes:
+  //   - Moodle 3.10–4.5 real `downloadcontent.php`: `File_Lecture_1_.4821` (`_.<contextid>`)
+  //   - Alternative/test formats: `File_Lecture_1_901` (`_<cmid>`) or `File_Lecture_1.901` (`.<id>`)
+  const FOLDER_ID_RE = /^(.+?)(?:_\.|_|\.)(\d+)$/;
+
+  // Detect optional single top-level course wrapper directory (e.g. "Course_Name_.214/index.html").
   const topSegments = new Set(archive.entries.map((e) => e.name.split('/')[0]).filter(Boolean));
   let stripPrefix = '';
   if (topSegments.size === 1) {
@@ -203,7 +221,7 @@ export function parseMoodleCourseZip(archive: ParsedZipArchive): ParsedMoodleCou
     const hasInnerIndex = archive.entries.some((e) => e.name === `${onlyTop}/index.html`);
     const hasInnerModule = archive.entries.some((e) => {
       const parts = e.name.split('/');
-      return parts.length >= 3 && parts[0] === onlyTop && /_\d+$/.test(parts[1] ?? '');
+      return parts.length >= 3 && parts[0] === onlyTop && FOLDER_ID_RE.test(parts[1] ?? '');
     });
     if (hasInnerIndex || hasInnerModule) {
       stripPrefix = `${onlyTop}/`;
@@ -215,27 +233,24 @@ export function parseMoodleCourseZip(archive: ParsedZipArchive): ParsedMoodleCou
     const rel = stripPrefix && entry.name.startsWith(stripPrefix) ? entry.name.slice(stripPrefix.length) : entry.name;
     if (!rel) continue;
 
-    if (rel.toLowerCase() === 'index.html') {
-      courseIndexHtml = archive.getText(entry);
-      const $ = cheerio.load(courseIndexHtml);
-      const h1 = cleanLabel($('h1, title').first().text());
-      if (h1) courseTitle = h1;
+    if (rel.toLowerCase() === 'index.html' || rel.toLowerCase() === 'about.html') {
+      if (rel.toLowerCase() === 'index.html') {
+        courseIndexHtml = archive.getText(entry);
+        const $ = cheerio.load(courseIndexHtml);
+        const h1 = cleanLabel($('h1, title').first().text());
+        if (h1) courseTitle = h1;
+      }
       continue;
     }
 
     const parts = rel.split('/');
     if (parts.length < 2) continue;
 
-    // Moodle's course_content_export names activity folders like:
-    //   "File_Lecture_1_1390/content/Lecture_1.pdf"
-    //   "Page_Practical_Handout_1390/content/index.html"
-    //   "Folder_Week_1_597/content/sub/doc.pdf"
-    //   "Assignment_Workshop_1080/intro/brief.pdf"
-    // Find the first folder segment ending in `_<digits>` (handles optional section subfolders too).
+    // Find the folder segment ending in `_.<id>`, `_<id>`, or `.<id>` (handles optional section subfolders too).
     let modSegIdx = -1;
     let cmid = 0;
     for (let i = 0; i < parts.length - 1; i += 1) {
-      const m = parts[i]!.match(/^(.+?)_(\d+)$/);
+      const m = parts[i]!.match(FOLDER_ID_RE);
       if (m?.[2]) {
         const parsedId = Number(m[2]);
         if (Number.isInteger(parsedId) && parsedId > 0) {
@@ -245,7 +260,22 @@ export function parseMoodleCourseZip(archive: ParsedZipArchive): ParsedMoodleCou
         }
       }
     }
-    if (modSegIdx === -1 || !cmid) continue;
+
+    if (modSegIdx === -1 || !cmid) {
+      // Fallback: still index non-HTML files in allFiles so filename lookup can match even custom ZIP layouts.
+      const fname = parts[parts.length - 1]!;
+      if (!/^(?:index|about)\.html?$/i.test(fname)) {
+        const safeName = sanitizeSegment(fname, { isFile: true, fallback: 'file' });
+        allFiles.push({
+          relPath: rel,
+          filename: safeName,
+          sizeBytes: entry.uncompressedSize,
+          readBuffer: () => archive.getBuffer(entry),
+        });
+        totalFiles += 1;
+      }
+      continue;
+    }
 
     const modFolder = parts[modSegIdx]!;
     const restParts = parts.slice(modSegIdx + 1);
@@ -253,7 +283,7 @@ export function parseMoodleCourseZip(archive: ParsedZipArchive): ParsedMoodleCou
 
     let mod = byCmid.get(cmid);
     if (!mod) {
-      const strippedId = modFolder.replace(/_\d+$/, '');
+      const strippedId = modFolder.replace(/(?:_\.|_|\.)\d+$/, '');
       const firstUnderscore = strippedId.indexOf('_');
       const folderType = firstUnderscore > 0 ? strippedId.slice(0, firstUnderscore) : 'Activity';
       const rawTitle = firstUnderscore > 0 ? strippedId.slice(firstUnderscore + 1) : strippedId;
@@ -293,52 +323,124 @@ export function parseMoodleCourseZip(archive: ParsedZipArchive): ParsedMoodleCou
       continue;
     }
 
-    mod.files.push({
+    const safeFile = {
       relPath: innerRel,
       filename: sanitizeSegment(filename, { isFile: true, fallback: 'file' }),
       sizeBytes: entry.uncompressedSize,
       readBuffer: () => archive.getBuffer(entry),
-    });
+    };
+    mod.files.push(safeFile);
+    allFiles.push({ ...safeFile, cmid, moduleTitle: mod.title });
     totalFiles += 1;
   }
 
-  return { courseTitle, courseIndexHtml, byCmid, totalFiles };
+  return { courseTitle, courseIndexHtml, byCmid, allFiles, sampleEntries, totalFiles };
+}
+
+function normalizeMatchKey(s: string): string {
+  return s.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
 /**
- * Find a matching file inside a parsed Moodle course ZIP for a given module ID & filename.
+ * Locate a module inside a parsed Moodle course ZIP by `cmid`, `contextid`, or normalized activity title.
+ */
+export function findModuleInMoodleZip(
+  zip: ParsedMoodleCourseZip | undefined,
+  moduleId: number | string | undefined,
+  moduleTitle?: string,
+  expectedType?: string,
+): MoodleZipModuleContent | null {
+  if (!zip) return null;
+  const numId = typeof moduleId === 'number' ? moduleId : moduleId ? Number(moduleId) : 0;
+  if (Number.isInteger(numId) && numId > 0) {
+    const direct = zip.byCmid.get(numId);
+    if (direct) return direct;
+  }
+  if (moduleTitle) {
+    const titleKey = normalizeMatchKey(moduleTitle);
+    if (titleKey.length >= 3) {
+      const candidates = Array.from(zip.byCmid.values()).filter((m) => normalizeMatchKey(m.title) === titleKey);
+      if (candidates.length === 1) return candidates[0]!;
+      if (candidates.length > 1 && expectedType) {
+        const exp = expectedType.toLowerCase();
+        const typed = candidates.find(
+          (m) =>
+            m.folderType.toLowerCase() === exp ||
+            (exp === 'resource' && m.folderType.toLowerCase() === 'file'),
+        );
+        if (typed) return typed;
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Find a matching file inside a parsed Moodle course ZIP using a 4-tier cascade:
+ *  1. Exact module ID (`cmid` or `contextid` extracted from `/pluginfile.php/<ctx>/...`)
+ *  2. Normalized activity title match (handles Moodle's `File_<Title>_.<contextid>` folders!)
+ *  3. Exact filename / normalized stem+ext match inside the matched module
+ *  4. Unique filename match across `zip.allFiles`
  */
 export function findFileInMoodleZip(
   zip: ParsedMoodleCourseZip | undefined,
   moduleId: number | string | undefined,
   candidateFilenames: Array<string | undefined>,
+  options?: { sourceUrl?: string; moduleTitle?: string; moduleType?: string },
 ): { filename: string; sizeBytes: number; readBuffer: () => Buffer } | null {
-  const numId = typeof moduleId === 'number' ? moduleId : moduleId ? Number(moduleId) : 0;
-  if (!zip || !Number.isInteger(numId) || numId <= 0) return null;
-  const mod = zip.byCmid.get(numId);
-  if (!mod || mod.files.length === 0) return null;
+  if (!zip) return null;
 
   const normalizedTargets = candidateFilenames
     .filter((f): f is string => Boolean(f && f.trim()))
     .map((f) => path.posix.basename(f).toLowerCase());
+  const normFileKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9.]+/g, '');
 
-  // 1. Exact case-insensitive filename match
-  for (const target of normalizedTargets) {
-    const exact = mod.files.find((f) => f.filename.toLowerCase() === target || f.relPath.toLowerCase() === target);
-    if (exact) return exact;
+  const matchInModule = (mod: MoodleZipModuleContent): { filename: string; sizeBytes: number; readBuffer: () => Buffer } | null => {
+    if (mod.files.length === 0) return null;
+    for (const target of normalizedTargets) {
+      const exact = mod.files.find((f) => f.filename.toLowerCase() === target || f.relPath.toLowerCase() === target);
+      if (exact) return exact;
+    }
+    for (const target of normalizedTargets) {
+      const tk = normFileKey(target);
+      const fuzzy = mod.files.find((f) => normFileKey(f.filename) === tk);
+      if (fuzzy) return fuzzy;
+    }
+    // Single-file resource module (e.g. mod_resource always has 1 primary file)
+    if (
+      mod.files.length === 1 &&
+      (mod.folderType.toLowerCase() === 'file' ||
+        mod.folderType.toLowerCase() === 'resource' ||
+        options?.moduleType === 'resource')
+    ) {
+      return mod.files[0]!;
+    }
+    return null;
+  };
+
+  // Tier 1: Direct cmid or pluginfile contextid match
+  const ctxMatch = options?.sourceUrl?.match(/\/pluginfile\.php\/(\d+)\//i);
+  const ctxId = ctxMatch?.[1] ? Number(ctxMatch[1]) : 0;
+  const directMod =
+    findModuleInMoodleZip(zip, moduleId, undefined, options?.moduleType) ??
+    (ctxId > 0 ? zip.byCmid.get(ctxId) ?? null : null);
+  if (directMod) {
+    const hit = matchInModule(directMod);
+    if (hit) return hit;
   }
 
-  // 2. Normalized alphanumeric stem + extension match (handles Moodle's underscore vs space differences)
-  const normKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9.]+/g, '');
-  for (const target of normalizedTargets) {
-    const tk = normKey(target);
-    const fuzzy = mod.files.find((f) => normKey(f.filename) === tk);
-    if (fuzzy) return fuzzy;
+  // Tier 2: Normalized module title match (crucial when Moodle names folders `File_<Title>_.<contextid>`)
+  const titleMod = findModuleInMoodleZip(zip, undefined, options?.moduleTitle, options?.moduleType);
+  if (titleMod) {
+    const hit = matchInModule(titleMod);
+    if (hit) return hit;
   }
 
-  // 3. Single-file resource module fallback (e.g. mod_resource always has 1 primary file)
-  if (mod.files.length === 1 && (mod.folderType.toLowerCase() === 'file' || mod.folderType.toLowerCase() === 'resource')) {
-    return mod.files[0]!;
+  // Tier 3: Unique filename match across allFiles (only when unambiguous!)
+  for (const target of normalizedTargets) {
+    if (!target.includes('.')) continue; // Avoid ambiguous extensionless title matches across whole course
+    const exactHits = zip.allFiles.filter((f) => f.filename.toLowerCase() === target);
+    if (exactHits.length === 1) return exactHits[0]!;
   }
 
   return null;

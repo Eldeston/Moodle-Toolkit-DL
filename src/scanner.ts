@@ -13,6 +13,7 @@ import {
 } from './manifest.js';
 import {
   detectCourseDownloadContent,
+  findModuleInMoodleZip,
   parseMoodleCourseZip,
   parseZipBuffer,
   type ParsedMoodleCourseZip,
@@ -1084,6 +1085,7 @@ export async function scanCourse(
             courseId: course.id,
             modulesInZip: courseZip.byCmid.size,
             filesInZip: courseZip.totalFiles,
+            ...(courseZip.byCmid.size === 0 ? { sampleEntries: courseZip.sampleEntries } : {}),
           });
         } catch (err) {
           warnings.push(
@@ -1315,7 +1317,7 @@ export async function scanCourse(
 
     // Hybrid bulk-ZIP optimization: if this folder or page is already inside Moodle's bulk course ZIP,
     // extract it locally with 0 extra HTTP activity requests!
-    const zipMod = courseZip?.byCmid.get(Number(mod.id));
+    const zipMod = findModuleInMoodleZip(courseZip, mod.id, mod.name, mod.module);
     if (zipMod && mod.module === 'page' && zipMod.contentHtmlFiles.length > 0) {
       const pageHtml = zipMod.contentHtmlFiles[0]!.html;
       await saveRaw(`page-${mod.id}.html`, pageHtml);

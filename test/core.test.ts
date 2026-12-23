@@ -3527,19 +3527,19 @@ test('moodle bulk course ZIP: detects downloadcontent.php and extracts page/fold
   const outDir = path.join(tmpDir, 'out');
   const zipPath = path.join(tmpDir, 'course-90.zip');
 
-  // Build a realistic Moodle "Download course content" ZIP structure using our own ZIP writer.
-  await fs.mkdir(path.join(zipStageDir, 'Page_Welcome_Guide_901', 'content'), { recursive: true });
-  await fs.mkdir(path.join(zipStageDir, 'Folder_Week_1_Materials_902', 'content'), { recursive: true });
-  await fs.mkdir(path.join(zipStageDir, 'File_Syllabus_903', 'content'), { recursive: true });
-  await fs.writeFile(path.join(zipStageDir, 'index.html'), '<html><body><h1>Bulk ZIP Course</h1></body></html>', 'utf8');
+  // Build a realistic Moodle "Download course content" ZIP structure using real Moodle `_.<contextid>` folder naming!
+  await fs.mkdir(path.join(zipStageDir, 'Course_Bulk_.900', 'Page_Welcome_Guide_.4901', 'content'), { recursive: true });
+  await fs.mkdir(path.join(zipStageDir, 'Course_Bulk_.900', 'Folder_Week_1_Materials_.4902', 'content'), { recursive: true });
+  await fs.mkdir(path.join(zipStageDir, 'Course_Bulk_.900', 'File_Syllabus_.4903', 'content'), { recursive: true });
+  await fs.writeFile(path.join(zipStageDir, 'Course_Bulk_.900', 'index.html'), '<html><body><h1>Bulk ZIP Course</h1></body></html>', 'utf8');
   await fs.writeFile(
-    path.join(zipStageDir, 'Page_Welcome_Guide_901', 'content', 'index.html'),
+    path.join(zipStageDir, 'Course_Bulk_.900', 'Page_Welcome_Guide_.4901', 'content', 'index.html'),
     '<html><body><div id="region-main"><div role="main"><p>Extracted from bulk ZIP!</p></div></div></body></html>',
     'utf8',
   );
-  await fs.writeFile(path.join(zipStageDir, 'Folder_Week_1_Materials_902', 'content', 'Slides.pdf'), '%PDF-1.4 slides', 'utf8');
-  await fs.writeFile(path.join(zipStageDir, 'Folder_Week_1_Materials_902', 'content', 'Notes.txt'), 'Week 1 notes', 'utf8');
-  await fs.writeFile(path.join(zipStageDir, 'File_Syllabus_903', 'content', 'Syllabus.pdf'), '%PDF-1.4 syllabus', 'utf8');
+  await fs.writeFile(path.join(zipStageDir, 'Course_Bulk_.900', 'Folder_Week_1_Materials_.4902', 'content', 'Slides.pdf'), '%PDF-1.4 slides', 'utf8');
+  await fs.writeFile(path.join(zipStageDir, 'Course_Bulk_.900', 'Folder_Week_1_Materials_.4902', 'content', 'Notes.txt'), 'Week 1 notes', 'utf8');
+  await fs.writeFile(path.join(zipStageDir, 'Course_Bulk_.900', 'File_Syllabus_.4903', 'content', 'Syllabus.pdf'), '%PDF-1.4 syllabus', 'utf8');
   await createCleanZipFile(zipStageDir, zipPath);
   const zipBuf = await fs.readFile(zipPath);
 
