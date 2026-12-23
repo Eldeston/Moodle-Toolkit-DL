@@ -18,7 +18,7 @@ It works **even when `enablewebservices=0` and `enablemobilewebservice=0`** by u
 > **Confirmation Gate:** Every live CLI command (`probe`, `courses`, `dry-run`, `sync`) prompts for `yes` before contacting Moodle (non-interactive runs fail closed unless `--yes` is passed after explicit user confirmation). `gui` sends zero Moodle requests on startup and confirms once inside the browser `#confirm-gate` modal.
 
 - **Private `.env` config:** Copy `.env.example` → `.env` (git-ignored) to store defaults and credentials. Prefer `MOODLE_COOKIES_FILE=./Cookies.txt` over storing a raw password.
-- **Generated outputs:** Real syncs write `courses/.moodle-archiver-manifest.json`, per-course `<Course>/_audit.json`, and Obsidian-ready standard GFM `<Folder> Index.md` files (root, course, section, and subsection — zero `[[wikilinks]]`).
+- **Generated outputs:** Real syncs store all tool metadata inside `<outDir>/.audits/` (`manifest.json`, `site-cache.json`, `requests.json`, `settings.json`, `courses/<Course>.audit.json`, and sesskey-redacted `raw-html/course-<id>/` snapshots; Obsidian-ignored, git-ignored, ZIP-excluded) and write clean Obsidian-ready standard GFM `<Folder> Index.md` files (root, course, section, and subsection — zero `[[wikilinks]]`).
 
 ```powershell
 # 1. Probe any Moodle site (no login required)
@@ -35,9 +35,17 @@ pnpm run dev -- courses --url https://moodle.example.edu --login
 pnpm run dev -- dry-run --url https://moodle.example.edu --cookies .\Cookies.txt --out .\courses
 pnpm run dev -- dry-run --url https://moodle.example.edu --login --course 12,34 --out .\courses
 
-# 5. Full sync (incremental manifest saved in .\courses\.moodle-archiver-manifest.json)
+# 5. Full sync (incremental manifest & raw HTML snapshots saved in .\courses\.audits\)
 pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --out .\courses --concurrency 5
+
+# 6. Offline Clean & Reformat (re-renders Markdown from .audits/raw-html/ + applies schema/cleanup, 0 Moodle requests)
+pnpm run dev -- cleanup --out .\courses
 ```
+
+## Offline HTML→Markdown Debugging & Vault Audit Workflow
+After one full sync (with **Skip known static modules** off for that pass), every fetched Moodle page is saved verbatim (with `sesskey` redacted) in `<outDir>/.audits/raw-html/course-<id>/`.
+- To test HTML→Markdown parser fixes or reformat filenames/schemas with **0 Moodle requests**, run `pnpm run dev -- cleanup --out .\courses` (replays `.audits/raw-html/` via `scanCourseFromRawHtml()`).
+- To audit all synced `.md` files for broken links or formatting artifacts without cluttering context, run a short scratch `.mjs` script in `<artifactDir>/scratch/`.
 
 ## Options Reference
 - `--profile <id>` / `profiles list|add|remove|migrate` — Manage multiple Moodle sites with strictly separate vaults & credentials while sharing Naming/Cleanup toolset defaults (auto-migrates legacy flat `courses/` into `courses/<site-slug>/` with 0 requests).
@@ -52,7 +60,8 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 - `--link-format url|html` — Export Moodle URL resources as Windows `.url` shortcuts (default) or `.html` redirects.
 - `--html-snapshots` — Also save standalone `.html` snapshots alongside `.md` pages, books, and forums.
 - `--name-source site|original` — Use Moodle display title (default) or server `Content-Disposition` filename as-is.
-- `--verbosity full|balanced|compact|minimal` — Naming compactness from most verbose (`full`, default) to shortest Windows paths (`minimal`; `compact`/`minimal` shorten `Week XX` → `WXX - `, use course shortname, and abbreviate academic words while protecting code/data files).
+- `--verbosity full|balanced|compact|minimal` — Naming compactness from most verbose (`full`, default) to shortest Windows paths (`minimal`; `compact`/`minimal` use course shortname and abbreviate academic words while protecting code/data files).
+- `--shorten-weeks` — Opt-in shortening of `Week XX` (and multi-week ranges like `Week 3 & Week 5`) → `WXX` using the active separator.
 - `--index-folders` / `--no-index-folders` — Prefix sections, subsections, and activity folders with Moodle display order (default: on).
 - `--index-files` — Prefix individual files inside folders with Moodle display order.
 - `--pad <2|3>` — Zero-padding width for order indices (default: `2`).
@@ -60,7 +69,7 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 - `--course-label fullname|shortname|custom` — Choose label source for course prefix / `{course}` token.
 - `--custom-course <str>` — Custom label when using `--course-label custom`.
 - `--separator <str>` — Separator between layered filename parts (default: `" - "`).
-- `--template <tpl>` — Custom filename template (`{course}`, `{section}`, `{subsection}`, `{index}`, `{title}`).
+- `--template <tpl>` — Unified filename template (`{course}`, `{course_short}`, `{section}`, `{subsection}`, `{week}`, `{week no.}`, `{index}`, `{index:3}`, `{title}`, `{file}`, `{orig}`, `{date}`, plus inline modifiers `:short` / `:N`; per-course short aliases configurable in GUI).
 - `--clean-names` — Clean copy-paste noise (`Copy of`, `(1)`, `(2)`, `_copy`, `final_final`).
 - `--mark-duplicates` / `--no-mark-duplicates` — Add read-only duplicate badges in section indexes (default: on).
 - `--clean-markdown` / `--clean-headings` / `--clean-prefixes` — Opt-in Markdown body, `# Heading` underscore, and glued academic prefix (`Week 01What`) cleanups.
@@ -76,7 +85,7 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 ## Build & Verify
 ```powershell
 pnpm run typecheck
-pnpm test   # 51/51 offline tests
+pnpm test   # 52/52 offline tests
 pnpm run build
 ```
 

@@ -13,7 +13,7 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
 ├── pnpm-workspace.yaml              # Allows esbuild build script for tsx
 ├── src/                             # Core TS library, CLI, HTTP/SSE server & GUI HTML
 │   ├── client.ts, cookies.ts, env.ts, mobile.ts, naming.ts, obsidian.ts
-│   ├── scanner.ts, downloader.ts, manifest.ts, paths.ts, html.ts
+│   ├── profiles.ts, scanner.ts, downloader.ts, manifest.ts, paths.ts, html.ts
 │   ├── types.ts, cli.ts, server.ts, index.ts
 │   └── gui/index.html               # Local single-page web GUI (zero external CDNs)
 ├── docs/ARCHITECTURE.md             # Technical architecture & security reference
@@ -50,17 +50,20 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
 - **Obsidian indexes (`<Folder> Index.md`, root `Moodle Archive Index.md`):** Use **standard GitHub Flavored Markdown links only** (`[Title](encoded/relative/path.ext)`) — **zero `[[wikilinks]]`**. Merge course/section/subsection summary at the top, separated from the outline by `---`.
 - **Assignments (`assign`):** Separate `Assessment Instructions.md` (with deadlines) and `Graded Feedback.md` (with submitted indicator, grade, and feedback) — no leading underscores on exported content files. **Exclude student's own uploaded submission files**; keep `Brief/` and `Feedback/`.
 - **Form / poll modules (`feedback`, `choice`, `survey`, `questionnaire`):** Note them **unlinked** in `<Folder> Index.md` without fetching or downloading them.
-- **Safety & secrets:** Never expose passwords or cookie values over `/api/status`; keep `.env`, `Cookies.txt`, `courses/`, `logs/`, `moodle-archiver-*.log`, `.moodle-archiver-manifest.json`, `.moodle-archiver-settings.json`, and `_audit.json` private and git-ignored.
+- **Safety & secrets:** Never expose passwords or cookie values over `/api/status`; keep `.env`, `.env.*`, `Cookies*.txt`, `.moodle-archiver-profiles.json`, `courses/`, `.audits/`, `logs/`, `moodle-archiver-*.log`, `.moodle-archiver-manifest.json`, `.moodle-archiver-settings.json`, and `_audit.json` private and git-ignored. Always redact live `sesskey` tokens (`[A-Za-z0-9_-]+`) via `redactMoodleSesskey()` before saving raw HTML snapshots.
 - **GUI request guard:** Keep `checkLoopbackRequest()` in `src/server.ts` running before every route (Host allow-list, Origin / `Sec-Fetch-Site` check, `application/json`-only `POST`). Never add CORS headers, and any new GUI `fetch` must send `Content-Type: application/json`.
 - **Sync state:** Never reset `state.syncing` / `abortController` in the shared error handler; only `/api/sync`'s own `finally` may clear them.
 - **Write containment:** All disk writes go through `toFsPath()` (throws outside `outDir`); stored manifest / `_audit.json` paths are filtered by `isSafeRelativePath()` on load.
 - **Moodle dates & zero-extra-download re-sync:** Extract `moodleDate` strictly from already-fetched sources (course DOM `.resourcelinkdetails`/`.activity-info`, expanded page `.modified`/`<time datetime>`/`.activity-dates`, HTTP `Last-Modified`, or existing manifest/`_audit.json` `lastModified`). Render ` · *<Date>*` in `<Section> Index.md` and ` · *Updated <Date>*` via `withMoodleSourceLink()` on Markdown exports, keep `cleanExistingArchive()` index link rewrites preserving ` · *<Date>*`, and never re-download archived binary files just to backfill metadata.
 - **Dedupe-aware request optimization & metadata:** `tryRehydrateKnownModule()` (`skipKnownModules`) must verify `entry.duplicateOf` on disk when `dedupeFiles` is enabled so deduplicated static modules are not re-fetched; `syncCourses()` must preserve `fileSha1` and `moodleDate` across `skipped`/`migrated` audit entries, reuse same-URL files locally with 0 GETs, and record `duplicates` + `suppressedLabels` in per-course `_audit.json`.
 - **Stream listener hygiene:** Whenever awaiting `'drain'` or `'finish'` on a `Writable` / `http.ServerResponse` (e.g. `src/zip.ts`), always detach all paired `'drain'`, `'error'`, and `'close'` listeners via `stream.off(...)` once settled to prevent `MaxListenersExceededWarning` leaks.
+- **Centralized `.audits/` & offline raw-HTML replay:** Store all tool metadata (`manifest.json`, `site-cache.json`, `requests.json`, `settings.json`, `courses/<Course>.audit.json`) and sesskey-redacted Moodle HTML snapshots (`raw-html/course-<id>/`) inside `<outDir>/.audits/` (transparent legacy root/`_audit.json` fallback + auto-migration). Use `scanCourseFromRawHtml()` / `pnpm run dev -- cleanup --out <dir>` to iterate on HTML→Markdown parser fixes **100% offline (0 Moodle requests)** instead of re-syncing.
+- **Renamed course cleanup & CLI preference hydration:** When a course's target folder changes (e.g. short alias or naming schema change), `syncCourses()` must purge superseded files, old `<Folder> Index.md`, legacy `_audit.json`, and empty previous directories in `previousFolders` (including under `--force`). Any new `NamingSettings` or `CleanupSettings` field added to `SavedPreferences` must be hydrated in **both** `src/server.ts` and `src/cli.ts` (`cleanup`, `dry-run`, `sync`).
+- **Real-world Moodle / Word HTML→Markdown invariants (`src/html.ts`, `src/naming.ts`):** Unwrap 1-column layout `<table>` boxes (Word shaded code/callout boxes) and tables containing `<pre>` blocks rather than turning them into 1-column Markdown tables; convert real multi-column `<table>` / `MsoTableGrid` elements to GFM tables and never let `isCodeLikeLine()` match GFM table rows (`| ... |`); recognize Word `<p class="Code">` and `<p class="CodeBlock">` classes (converting inner `<br>` to `\n` before `.text()`), unwrap `<strong>`/`<em>` inside `<code>`, and trim dangling trailing prepositions/articles (`for`, `of`, `and`, `the`, etc.) in `trimStemAtWordBoundary()`.
 - **Toolchain gotchas:**
   - `pnpm` v12 reads `allowBuilds` from `pnpm-workspace.yaml` (not `package.json`'s `pnpm.onlyBuiltDependencies`).
   - Keep VS Code `.venv` terminal auto-activation disabled (`python.terminal.activateEnvironment: false` in `.vscode/settings.json`).
-  - On Windows PowerShell 5.1, prefer short scratch `.py` scripts over complex quoted `python -c "..."` one-liners.
+  - On Windows PowerShell 5.1, prefer short scratch `.mjs`/`.py` scripts in `<artifactDir>/scratch/` over complex double-quoted `node -e "..."` / `python -c "..."` one-liners containing backticks or regexes.
 
 ## Versioning Policy
 - Current release: **`v1.0.21`** (see [CHANGELOG.md](CHANGELOG.md)).
@@ -81,4 +84,4 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
 - [x] Fix course / section / subsection summary (description) capture in the named index files (Moodle 4.5 `[data-for="sectioninfo"]` selector added in `v1.0.5`)
 - [ ] Split `src/scanner.ts` (~1.9k lines) into per-activity modules
 - [x] Reserve the sync slot before `/api/sync`'s scan phase (`v1.0.8`)
-- Never commit or share `.env`, `config.json`, `Cookies.txt`, session tokens, `.moodle-archiver-manifest.json`, `_audit.json`, or course credentials.
+- Never commit or share `.env`, `.env.*`, `config.json`, `Cookies*.txt`, `.moodle-archiver-profiles.json`, `.audits/`, session tokens, `.moodle-archiver-manifest.json`, `_audit.json`, or course credentials.
