@@ -25,10 +25,13 @@ export type ModuleKind =
 
 export type FileNameSource = 'site' | 'original';
 export type CourseLabelMode = 'fullname' | 'shortname' | 'custom';
+export type NamingVerbosity = 'full' | 'balanced' | 'compact' | 'minimal';
 
 export interface NamingSettings {
   /** 'site' keeps the Moodle display title; 'original' prefers the server filename (Content-Disposition). */
   fileNameSource: FileNameSource;
+  /** Naming verbosity level from most verbose ('full') to shortest ('minimal') for Windows MAX_PATH friendliness. */
+  verbosity: NamingVerbosity;
   /** Prefix sections, subsections, and activity folders with Moodle display order (e.g. "01 Week 1"). */
   indexFolders: boolean;
   /** Prefix individual files with Moodle display order (e.g. "01 Slides.pdf"). */
@@ -43,12 +46,19 @@ export interface NamingSettings {
   customCourseLabel: string;
   /** Separator used between layered filename parts (e.g. " - ", "_", " "). */
   separator: string;
-  /** Optional custom filename template. When blank, layers compose automatically.
-   * Tokens: {course}, {section}, {subsection}, {index}, {title}
+  /** Optional custom filename template. When blank, defaults to "{file}".
+   * Supports {course}, {course_short}, {section}, {subsection}, {week}, {index}, {index:3}, {file}/{title}, {orig}, {date},
+   * plus optional :short or :<maxLen> modifiers (e.g. {file:40}, {section:short}).
    */
   customTemplate: string;
+  /** Optional folder schema template for Course/Section layout (e.g. "{course_short}/{index} {section}"). Blank uses default. */
+  folderTemplate?: string;
+  /** Optional per-course custom short alias map (keyed by String(courseId), e.g. { "42": "NVidia DL" }). */
+  courseAliases?: Record<string, string>;
   /** Clean accidental copy-paste noise like "(1)", "(2)", "Copy of", "_copy", or repeated separators. */
   cleanHumanNoise: boolean;
+  /** Opt-in: shorten "Week XX" / "Week X & Week Y" labels to "WXX" / "WXX & WYY" (default: false). */
+  shortenWeekLabels: boolean;
 }
 
 export interface CleanupSettings {

@@ -7,7 +7,7 @@ import { cleanExistingArchive, purgeArchivedCourses } from './cleanup.js';
 import { MoodleClient, normalizeBaseUrl, type RequestStats } from './client.js';
 import { CookieJar } from './cookies.js';
 import { syncCourses } from './downloader.js';
-import { readEnvConfig } from './env.js';
+import { parseEnvContent, readEnvConfig, type EnvConfig } from './env.js';
 import {
   DEFAULT_LOG_FILES,
   DEFAULT_LOG_LEVEL,
@@ -35,8 +35,19 @@ import {
   resolveCleanupSettings,
   resolveContentFilters,
   resolveNamingSettings,
+  suggestShortCourseAlias,
 } from './naming.js';
 import { isPathInside } from './paths.js';
+import {
+  deleteProfile,
+  detectFlatArchive,
+  loadProfilesRegistry,
+  migrateFlatCoursesToSiteFolder,
+  resolveEffectiveSettingsDir,
+  saveProfilesRegistry,
+  upsertProfile,
+  type SiteProfile,
+} from './profiles.js';
 import { scanCourse } from './scanner.js';
 import { DEFAULT_ZIP_NAME_TEMPLATE, formatZipFilename, streamCleanZipArchive } from './zip.js';
 import type {
@@ -72,9 +83,17 @@ export interface GuiServerOptions {
   logFiles?: number;
   /** Minimum log level written to file (default: info). */
   logLevel?: RunLogLevel;
+  /** Optional root directory for `.moodle-archiver-profiles.json` and shared settings. */
+  profilesRootDir?: string;
+  /** Optional initial profile ID to activate on startup. */
+  profileId?: string;
 }
 
 interface ServerState {
+  profilesRootDir: string;
+  coursesParentDir: string;
+  profiles: SiteProfile[];
+  activeProfileId: string | null;
   baseUrl: string;
   outDir: string;
   client: MoodleClient | null;
@@ -229,8 +248,38 @@ function pushLog(state: ServerState, level: LogLevel, source: string, message: s
   broadcastEvent(state, 'console', entry);
 }
 
-function getEnvAuthHint(): { hasPasswordCreds: boolean; hasCookies: boolean; url?: string } {
-  const cfg = readEnvConfig();
+async function readProfileEnvConfig(profile: SiteProfile | null, rootDir: string): Promise<EnvConfig> {
+  if (profile?.envFile) {
+    try {
+      const raw = await fs.readFile(path.resolve(rootDir, profile.envFile), 'utf8');
+      const parsed = parseEnvContent(raw);
+      const cfg = readEnvConfig(parsed as NodeJS.ProcessEnv);
+      if (profile.cookiesFile && !cfg.cookiesFile) cfg.cookiesFile = path.resolve(rootDir, profile.cookiesFile);
+      if (profile.baseUrl && !cfg.url) cfg.url = profile.baseUrl;
+      return cfg;
+    } catch {
+      // Fall through to profile cookiesFile / process.env.
+    }
+  }
+  if (profile?.cookiesFile) {
+    return {
+      url: profile.baseUrl || undefined,
+      cookiesFile: path.resolve(rootDir, profile.cookiesFile),
+    };
+  }
+  if (profile) {
+    // Do not leak default .env credentials into an explicitly separate profile that has no envFile/cookiesFile.
+    return { url: profile.baseUrl || undefined };
+  }
+  return readEnvConfig();
+}
+
+async function getEnvAuthHint(profile: SiteProfile | null = null, rootDir = process.cwd()): Promise<{
+  hasPasswordCreds: boolean;
+  hasCookies: boolean;
+  url?: string;
+}> {
+  const cfg = await readProfileEnvConfig(profile, rootDir);
   return {
     hasPasswordCreds: Boolean(cfg.username && cfg.password),
     hasCookies: Boolean(cfg.cookiesFile || cfg.cookieHeader),
@@ -270,6 +319,10 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       ? normalizeBaseUrl(envCfg.url)
       : '';
   const initialOutDir = path.resolve(options.outDir ?? envCfg.outDir ?? path.join(process.cwd(), 'courses'));
+  const profilesRootDir = path.resolve(
+    options.profilesRootDir ?? (options.outDir ? initialOutDir : process.cwd()),
+  );
+  const coursesParentDir = options.outDir ? initialOutDir : path.resolve(envCfg.outDir ?? path.join(process.cwd(), 'courses'));
   const logFiles = clampLogFiles(options.logFiles ?? envCfg.logFiles ?? DEFAULT_LOG_FILES);
   const ownsLogger = !options.logger;
   const logger =
@@ -283,14 +336,32 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
         })
       : NOOP_LOGGER);
 
-  const initialHistory = await loadRequestHistory(initialOutDir, DEFAULT_REQUEST_WINDOW_DAYS);
-  const savedPrefs = await loadSavedPreferences(initialOutDir);
+  const registry = await loadProfilesRegistry(profilesRootDir);
+  const activeProfile: SiteProfile | null =
+    (options.profileId
+      ? registry.profiles.find((p) => p.id === options.profileId)
+      : registry.activeProfileId
+        ? registry.profiles.find((p) => p.id === registry.activeProfileId)
+        : undefined) ?? null;
+
+  const effectiveBaseUrl = activeProfile?.baseUrl || initialUrl;
+  const effectiveOutDir = activeProfile?.outDir || initialOutDir;
+  const effectiveSettingsDir = resolveEffectiveSettingsDir(profilesRootDir, activeProfile, effectiveOutDir);
+
+  const initialHistory = await loadRequestHistory(effectiveOutDir, DEFAULT_REQUEST_WINDOW_DAYS);
+  const savedPrefs =
+    (await loadSavedPreferences(effectiveSettingsDir)) ??
+    (effectiveSettingsDir !== effectiveOutDir ? await loadSavedPreferences(effectiveOutDir) : null);
 
   const state: ServerState = {
-    baseUrl: initialUrl,
-    outDir: initialOutDir,
+    profilesRootDir,
+    coursesParentDir,
+    profiles: registry.profiles,
+    activeProfileId: activeProfile?.id ?? null,
+    baseUrl: effectiveBaseUrl,
+    outDir: effectiveOutDir,
     client: null,
-    probe: initialUrl ? await loadSiteProbeCache(initialOutDir, initialUrl) : null,
+    probe: effectiveBaseUrl ? await loadSiteProbeCache(effectiveOutDir, effectiveBaseUrl) : null,
     authenticated: false,
     courses: [],
     lastScans: [],
@@ -317,6 +388,44 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
     requestWindowDays: DEFAULT_REQUEST_WINDOW_DAYS,
     logger,
     logFiles,
+  };
+
+  const getActiveProfile = (): SiteProfile | null =>
+    state.activeProfileId ? state.profiles.find((p) => p.id === state.activeProfileId) ?? null : null;
+
+  const applyProfileToState = async (profile: SiteProfile | null): Promise<void> => {
+    await flushRequestHistory();
+    state.activeProfileId = profile?.id ?? null;
+    state.baseUrl = profile?.baseUrl ?? initialUrl;
+    state.outDir = profile?.outDir ?? initialOutDir;
+    // Strict session & course isolation across Moodle sites:
+    state.client = null;
+    state.authenticated = false;
+    state.userHint = undefined;
+    state.courses = [];
+    state.lastScans = [];
+    state.lastScansExpanded = false;
+    state.lastScansSignature = '';
+    state.lastSummary = null;
+    state.probe = state.baseUrl ? await loadSiteProbeCache(state.outDir, state.baseUrl) : null;
+    const hist = await loadRequestHistory(state.outDir, state.requestWindowDays);
+    state.rollingStats = { ...hist.rollingTotal };
+    const settingsDir = resolveEffectiveSettingsDir(state.profilesRootDir, profile, state.outDir);
+    const prefs =
+      (await loadSavedPreferences(settingsDir)) ??
+      (settingsDir !== state.outDir ? await loadSavedPreferences(state.outDir) : null);
+    if (prefs) {
+      state.naming = prefs.naming;
+      state.filters = prefs.filters;
+      state.cleanup = prefs.cleanup;
+      state.linkFormat = prefs.linkFormat;
+      state.includeHtmlSnapshots = prefs.includeHtmlSnapshots;
+      state.concurrency = prefs.concurrency;
+      state.maxFileSizeMb = prefs.maxFileSizeMb;
+      state.skipKnownModules = prefs.skipKnownModules;
+      state.zipNameTemplate = prefs.zipNameTemplate ?? DEFAULT_ZIP_NAME_TEMPLATE;
+      state.zipExcludePersonal = prefs.zipExcludePersonal ?? false;
+    }
   };
 
   const flushRequestHistory = async (): Promise<void> => {
@@ -353,7 +462,8 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
 
   const persistCurrentPreferences = async (): Promise<void> => {
     try {
-      await savePreferences(state.outDir, {
+      const targetDir = resolveEffectiveSettingsDir(state.profilesRootDir, getActiveProfile(), state.outDir);
+      await savePreferences(targetDir, {
         naming: state.naming,
         filters: state.filters,
         cleanup: state.cleanup,
@@ -436,7 +546,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
     'notice',
     'Live actions (Probe, Sign In, Dry-Run, Sync) send real HTTP requests that may be logged or rate-limited by IT.',
   );
-  const envHint = getEnvAuthHint();
+  const envHint = await getEnvAuthHint(getActiveProfile(), state.profilesRootDir);
   if (envHint.hasPasswordCreds || envHint.hasCookies) {
     pushLog(state, 'info', 'env', 'Detected private .env credentials (values stay hidden).');
   }
@@ -466,8 +576,14 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       }
 
       if (method === 'GET' && pathname === '/api/status') {
-        const authHint = getEnvAuthHint();
+        const curProfile = getActiveProfile();
+        const authHint = await getEnvAuthHint(curProfile, state.profilesRootDir);
+        const flatArchive = await detectFlatArchive(state.coursesParentDir);
         sendJson(res, 200, {
+          profiles: state.profiles,
+          activeProfileId: state.activeProfileId,
+          useSharedSettings: curProfile ? curProfile.useSharedSettings : true,
+          flatArchive,
           baseUrl: state.baseUrl,
           outDir: state.outDir,
           probe: state.probe,
@@ -497,6 +613,181 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           logFiles: state.logFiles,
           logLevel: state.logger.level,
         });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/profiles') {
+        const flatArchive = await detectFlatArchive(state.coursesParentDir);
+        sendJson(res, 200, {
+          profiles: state.profiles,
+          activeProfileId: state.activeProfileId,
+          flatArchive,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/profiles/migrate') {
+        if (state.syncing) {
+          sendJson(res, 409, { error: 'Cannot migrate flat courses while a sync is active.' });
+          return;
+        }
+        const body = await readJsonBody<{ siteSlug?: string; label?: string; coursesDir?: string }>(req);
+        const targetCourses = body.coursesDir?.trim() ? path.resolve(body.coursesDir.trim()) : state.coursesParentDir;
+        const result = await migrateFlatCoursesToSiteFolder(targetCourses, {
+          siteSlug: body.siteSlug,
+          label: body.label,
+          fallbackBaseUrl: state.baseUrl,
+          rootSettingsDir: state.profilesRootDir,
+          profilesRootDir: state.profilesRootDir,
+        });
+        const refreshed = await loadProfilesRegistry(state.profilesRootDir);
+        state.profiles = refreshed.profiles;
+        if (result.profile) {
+          await applyProfileToState(result.profile);
+          pushLog(
+            state,
+            'ok',
+            'profiles',
+            `Migrated flat courses into site folder "${result.targetOutDir}" (${result.movedItems.length} item(s), 0 Moodle requests).`,
+          );
+        }
+        sendJson(res, 200, {
+          ...result,
+          profiles: state.profiles,
+          activeProfileId: state.activeProfileId,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/profiles/save') {
+        if (state.syncing) {
+          sendJson(res, 409, { error: 'Cannot modify site profiles while a sync is active.' });
+          return;
+        }
+        const body = await readJsonBody<{
+          id?: string;
+          label?: string;
+          baseUrl?: string;
+          outDir?: string;
+          envFile?: string;
+          cookiesFile?: string;
+          useSharedSettings?: boolean;
+          setActive?: boolean;
+          autoMigrateFlat?: boolean;
+        }>(req);
+        const rawUrl = (body.baseUrl ?? '').trim();
+        if (!rawUrl) {
+          sendJson(res, 400, { error: 'Moodle site URL is required for a site profile.' });
+          return;
+        }
+        const normalizedUrl = normalizeBaseUrl(rawUrl);
+
+        // Auto-updater: if courses/ currently holds a flat archive from another (or primary) site,
+        // automatically migrate it into its own site subfolder before registering the new profile.
+        let migration = null;
+        if (body.autoMigrateFlat !== false) {
+          const flat = await detectFlatArchive(state.coursesParentDir);
+          if (flat.isFlat) {
+            migration = await migrateFlatCoursesToSiteFolder(state.coursesParentDir, {
+              fallbackBaseUrl: flat.baseUrl || state.baseUrl,
+              rootSettingsDir: state.profilesRootDir,
+              profilesRootDir: state.profilesRootDir,
+            });
+            if (migration.migrated) {
+              pushLog(
+                state,
+                'ok',
+                'profiles',
+                `Auto-migrated existing flat archive into "${migration.targetOutDir}" (0 Moodle requests) before adding multi-site profile.`,
+              );
+            }
+          }
+        }
+
+        const { registry: nextReg, profile } = await upsertProfile(
+          state.profilesRootDir,
+          {
+            id: body.id,
+            label: body.label,
+            baseUrl: normalizedUrl,
+            outDir: body.outDir,
+            envFile: body.envFile,
+            cookiesFile: body.cookiesFile,
+            useSharedSettings: body.useSharedSettings,
+            setActive: body.setActive !== false,
+          },
+          state.coursesParentDir,
+        );
+        state.profiles = nextReg.profiles;
+        if (body.setActive !== false) {
+          await applyProfileToState(profile);
+        }
+        pushLog(state, 'ok', 'profiles', `Saved site profile "${profile.label}" (${profile.baseUrl} -> ${profile.outDir}).`);
+        sendJson(res, 200, {
+          profile,
+          profiles: state.profiles,
+          activeProfileId: state.activeProfileId,
+          migration,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/profiles/select') {
+        if (state.syncing) {
+          sendJson(res, 409, { error: 'Cannot switch site profiles while a sync is active.' });
+          return;
+        }
+        const body = await readJsonBody<{ id?: string }>(req);
+        const target = state.profiles.find((p) => p.id === body.id);
+        if (!target) {
+          sendJson(res, 404, { error: `Unknown site profile: ${body.id ?? ''}` });
+          return;
+        }
+        const reg = await loadProfilesRegistry(state.profilesRootDir);
+        reg.activeProfileId = target.id;
+        await saveProfilesRegistry(state.profilesRootDir, reg);
+        await applyProfileToState(target);
+        pushLog(state, 'info', 'profiles', `Switched to site profile "${target.label}" (${target.baseUrl}). Session reset for isolation.`);
+        sendJson(res, 200, {
+          profile: target,
+          profiles: state.profiles,
+          activeProfileId: state.activeProfileId,
+          baseUrl: state.baseUrl,
+          outDir: state.outDir,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/profiles/delete') {
+        if (state.syncing) {
+          sendJson(res, 409, { error: 'Cannot delete a site profile while a sync is active.' });
+          return;
+        }
+        const body = await readJsonBody<{ id?: string }>(req);
+        if (!body.id) {
+          sendJson(res, 400, { error: 'Profile id is required.' });
+          return;
+        }
+        const reg = await deleteProfile(state.profilesRootDir, body.id);
+        state.profiles = reg.profiles;
+        const nextActive = reg.activeProfileId ? reg.profiles.find((p) => p.id === reg.activeProfileId) ?? null : null;
+        await applyProfileToState(nextActive);
+        pushLog(state, 'info', 'profiles', `Removed site profile "${body.id}" from registry (local files untouched).`);
+        sendJson(res, 200, {
+          profiles: state.profiles,
+          activeProfileId: state.activeProfileId,
+        });
+        return;
+      }
+
+      if (method === 'POST' && pathname === '/api/naming/shorten-course') {
+        const body = await readJsonBody<{ fullname?: string; shortname?: string; maxLen?: number }>(req);
+        const suggested = suggestShortCourseAlias(
+          body.fullname ?? '',
+          body.shortname,
+          typeof body.maxLen === 'number' && Number.isFinite(body.maxLen) ? Math.max(8, Math.min(64, Math.floor(body.maxLen))) : 28,
+        );
+        sendJson(res, 200, { suggested });
         return;
       }
 
@@ -641,7 +932,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
       }
 
       if (method === 'POST' && pathname === '/api/auth/env') {
-        const cfg = readEnvConfig();
+        const cfg = await readProfileEnvConfig(getActiveProfile(), state.profilesRootDir);
         const targetUrl = normalizeBaseUrl(cfg.url || state.baseUrl);
         if (!cfg.cookiesFile && !cfg.cookieHeader && !(cfg.username && cfg.password)) {
           sendJson(res, 400, { ok: false, message: 'No credentials configured in .env.' });
@@ -1112,7 +1403,7 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
           state,
           'ok',
           'cleanup',
-          `Offline cleanup ${result.dryRun ? 'preview' : 'complete'}: ${result.coursesScanned} course(s), ${result.markdownCleaned} Markdown cleaned, ${result.renamed} renamed, ${result.deduplicated} deduplicated (${(result.bytesSaved / 1024).toFixed(1)} KiB saved), ${result.duplicateGroups.length} duplicate group(s) found.`,
+          `Offline cleanup ${result.dryRun ? 'preview' : 'complete'}: ${result.coursesScanned} course(s), ${result.markdownRerendered} re-rendered from raw HTML, ${result.markdownCleaned} Markdown cleaned, ${result.renamed} renamed, ${result.deduplicated} deduplicated (${(result.bytesSaved / 1024).toFixed(1)} KiB saved), ${result.duplicateGroups.length} duplicate group(s) found.`,
         );
         sendJson(res, 200, result);
         return;

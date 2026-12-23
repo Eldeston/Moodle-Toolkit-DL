@@ -10,7 +10,7 @@ import {
   SETTINGS_FILENAME,
   SITE_CACHE_FILENAME,
 } from './manifest.js';
-import { isPathInside, sanitizeSegment } from './paths.js';
+import { isPathInside, sanitizeSegment, stripLongPathPrefix, toLongFsPath } from './paths.js';
 
 export const DEFAULT_ZIP_NAME_TEMPLATE = 'Moodle-Archive-{date}';
 
@@ -57,7 +57,7 @@ function crc32Update(crc: number, buf: Buffer): number {
 async function computeFileCrc32(absPath: string): Promise<number> {
   return new Promise((resolve, reject) => {
     let crc = 0;
-    const stream = createReadStream(absPath);
+    const stream = createReadStream(toLongFsPath(absPath));
     stream.on('data', (chunk: Buffer | string) => {
       crc = crc32Update(crc, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     });
@@ -309,7 +309,7 @@ async function collectZipFiles(
   const walk = async (dirAbs: string, relDir: string, depth: number): Promise<void> => {
     let entries;
     try {
-      entries = await fs.readdir(dirAbs, { withFileTypes: true });
+      entries = await fs.readdir(toLongFsPath(dirAbs), { withFileTypes: true });
     } catch {
       return;
     }
@@ -317,7 +317,7 @@ async function collectZipFiles(
     for (const ent of entries) {
       const childAbs = path.join(dirAbs, ent.name);
       if (!isPathInside(rootAbs, childAbs)) continue;
-      if (excludeAbs && childAbs.toLowerCase() === excludeAbs) {
+      if (excludeAbs && stripLongPathPrefix(childAbs).toLowerCase() === stripLongPathPrefix(excludeAbs).toLowerCase()) {
         excludedCount += 1;
         continue;
       }
@@ -340,7 +340,7 @@ async function collectZipFiles(
       if (ent.isDirectory()) {
         await walk(childAbs, childRel, depth + 1);
       } else if (ent.isFile()) {
-        const stat = await fs.stat(childAbs);
+        const stat = await fs.stat(toLongFsPath(childAbs));
         files.push({ absPath: childAbs, relPosix: childRel, size: stat.size, mtime: stat.mtime });
       }
     }
@@ -382,7 +382,7 @@ export async function streamCleanZipArchive(
       crc = file.size > 0 ? await computeFileCrc32(file.absPath) : 0;
       compressedSize = file.size;
     } else {
-      let raw = await fs.readFile(file.absPath);
+      let raw = await fs.readFile(toLongFsPath(file.absPath));
       if (shouldSanitizeMd) {
         const origText = raw.toString('utf8');
         const cleanedText = sanitizeMarkdownForSharing(file.relPosix, origText);
@@ -427,7 +427,7 @@ export async function streamCleanZipArchive(
       await writeChunk(output, deflatedBuf);
       offset += deflatedBuf.length;
     } else if (uncompressedSize > 0) {
-      const rs = createReadStream(file.absPath);
+      const rs = createReadStream(toLongFsPath(file.absPath));
       for await (const chunk of rs) {
         const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
         await writeChunk(output, buf);
@@ -505,7 +505,7 @@ export async function createCleanZipFile(
   zipFilePath: string,
   options: { courseFolders?: string[]; excludePersonal?: boolean } = {},
 ): Promise<ZipArchiveSummary & { zipPath: string }> {
-  const targetAbs = path.resolve(zipFilePath);
+  const targetAbs = toLongFsPath(path.resolve(zipFilePath));
   const partAbs = `${targetAbs}.part`;
   await fs.mkdir(path.dirname(targetAbs), { recursive: true });
   const ws = createWriteStream(partAbs);

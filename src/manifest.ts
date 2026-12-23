@@ -9,15 +9,79 @@ import {
   resolveContentFilters,
   resolveNamingSettings,
 } from './naming.js';
-import { isSafeRelativePath } from './paths.js';
+import { isSafeRelativePath, sanitizeSegment, toLongFsPath } from './paths.js';
 import type { ArchiveManifest, CleanupSettings, ContentFilters, ManifestEntry, NamingSettings, SiteProbe } from './types.js';
 
+export const AUDITS_DIRNAME = '.audits';
 export const MANIFEST_FILENAME = '.moodle-archiver-manifest.json';
 export const SITE_CACHE_FILENAME = '.moodle-archiver-site-cache.json';
 export const REQUEST_HISTORY_FILENAME = '.moodle-archiver-requests.json';
 export const SETTINGS_FILENAME = '.moodle-archiver-settings.json';
 export const COURSE_AUDIT_FILENAME = '_audit.json';
 export const DEFAULT_REQUEST_WINDOW_DAYS = 7;
+
+export function getAuditsDir(outDir: string): string {
+  return toLongFsPath(path.join(outDir, AUDITS_DIRNAME));
+}
+
+export function getSettingsPath(outDir: string): string {
+  return toLongFsPath(path.join(outDir, AUDITS_DIRNAME, 'settings.json'));
+}
+
+export function getRequestHistoryPath(outDir: string): string {
+  return toLongFsPath(path.join(outDir, AUDITS_DIRNAME, 'requests.json'));
+}
+
+export function getSiteCachePath(outDir: string): string {
+  return toLongFsPath(path.join(outDir, AUDITS_DIRNAME, 'site-cache.json'));
+}
+
+export function getRawHtmlDir(outDir: string, courseId: number): string {
+  return toLongFsPath(path.join(outDir, AUDITS_DIRNAME, 'raw-html', `course-${courseId}`));
+}
+
+/**
+ * Redact live Moodle CSRF sesskey tokens before saving raw HTML/JSON snapshots into `.audits/raw-html/`.
+ */
+export function redactMoodleSesskey(raw: string): string {
+  return raw
+    .replace(/(["']sesskey["']\s*:\s*["'])[A-Za-z0-9_-]+(["'])/gi, '$1[REDACTED]$2')
+    .replace(/(name=["']sesskey["'][^>]*value=["'])[A-Za-z0-9_-]+(["'])/gi, '$1[REDACTED]$2')
+    .replace(/(value=["'])[A-Za-z0-9_-]+(["'][^>]*name=["']sesskey["'])/gi, '$1[REDACTED]$2')
+    .replace(/(\bsesskey=)[A-Za-z0-9_-]+/gi, '$1[REDACTED]');
+}
+
+/**
+ * Save an exact fetched Moodle HTML page or AJAX state JSON into `<outDir>/.audits/raw-html/course-<id>/`
+ * with sesskey tokens redacted (0 extra HTTP requests). Non-fatal on write errors.
+ */
+export async function saveRawMoodleHtml(
+  outDir: string,
+  courseId: number,
+  filename: string,
+  rawContent: string,
+): Promise<string | null> {
+  try {
+    const dir = getRawHtmlDir(outDir, courseId);
+    await fs.mkdir(dir, { recursive: true });
+    const safeName = sanitizeSegment(filename, { isFile: true, maxLength: 100, fallback: 'page.html' });
+    const targetPath = toLongFsPath(path.join(dir, safeName));
+    const tmpPath = `${targetPath}.tmp`;
+    await fs.writeFile(tmpPath, redactMoodleSesskey(rawContent), 'utf8');
+    await fs.rename(tmpPath, targetPath);
+    return targetPath;
+  } catch {
+    return null;
+  }
+}
+
+async function readFileWithLegacyFallback(primaryPath: string, legacyPath: string): Promise<string> {
+  try {
+    return await fs.readFile(primaryPath, 'utf8');
+  } catch {
+    return await fs.readFile(legacyPath, 'utf8');
+  }
+}
 
 /**
  * Non-secret persistent user customization preferences (auto-saved in `<outDir>/.moodle-archiver-settings.json`).
@@ -63,6 +127,18 @@ export function computeFormatSignature(
     cleanHumanNoise: resolved.cleanHumanNoise,
     linkFormat,
   };
+  if (resolved.verbosity !== 'full') {
+    payloadObj.verbosity = resolved.verbosity;
+  }
+  if (resolved.shortenWeekLabels) {
+    payloadObj.shortenWeekLabels = true;
+  }
+  if (resolved.folderTemplate) {
+    payloadObj.folderTemplate = resolved.folderTemplate;
+  }
+  if (resolved.courseAliases && Object.keys(resolved.courseAliases).length > 0) {
+    payloadObj.courseAliases = resolved.courseAliases;
+  }
   if (resolvedCleanup.cleanGluedPrefixes) {
     payloadObj.cleanGluedPrefixes = true;
   }
@@ -72,7 +148,10 @@ export function computeFormatSignature(
 
 export async function loadSavedPreferences(outDir: string): Promise<SavedPreferences | null> {
   try {
-    const raw = await fs.readFile(path.join(outDir, SETTINGS_FILENAME), 'utf8');
+    const raw = await readFileWithLegacyFallback(
+      getSettingsPath(outDir),
+      toLongFsPath(path.join(outDir, SETTINGS_FILENAME)),
+    );
     const parsed = JSON.parse(raw) as Partial<SavedPreferences>;
     if (!parsed || parsed.version !== 1) return null;
     const conc = Number(parsed.concurrency);
@@ -117,11 +196,12 @@ export async function savePreferences(
     zipNameTemplate: input.zipNameTemplate !== undefined ? input.zipNameTemplate.trim() || undefined : existing?.zipNameTemplate,
     zipExcludePersonal: input.zipExcludePersonal ?? existing?.zipExcludePersonal ?? false,
   };
-  await fs.mkdir(outDir, { recursive: true });
-  const targetPath = path.join(outDir, SETTINGS_FILENAME);
+  const targetPath = getSettingsPath(outDir);
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
   const tmpPath = `${targetPath}.tmp`;
   await fs.writeFile(tmpPath, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
   await fs.rename(tmpPath, targetPath);
+  await fs.rm(toLongFsPath(path.join(outDir, SETTINGS_FILENAME)), { force: true }).catch(() => undefined);
   return next;
 }
 
@@ -184,7 +264,10 @@ export async function loadRequestHistory(
 ): Promise<{ file: RequestHistoryFile; rollingTotal: DailyRequestBucket }> {
   let buckets: Record<string, DailyRequestBucket> = {};
   try {
-    const raw = await fs.readFile(path.join(outDir, REQUEST_HISTORY_FILENAME), 'utf8');
+    const raw = await readFileWithLegacyFallback(
+      getRequestHistoryPath(outDir),
+      toLongFsPath(path.join(outDir, REQUEST_HISTORY_FILENAME)),
+    );
     const parsed = JSON.parse(raw) as Partial<RequestHistoryFile>;
     if (parsed && parsed.buckets && typeof parsed.buckets === 'object') {
       buckets = pruneBuckets(parsed.buckets, windowDays, now);
@@ -214,11 +297,12 @@ export async function addRequestHistoryDelta(
     post: prev.post + Math.max(0, delta.post),
     total: prev.total + Math.max(0, delta.total),
   };
-  await fs.mkdir(outDir, { recursive: true });
-  const targetPath = path.join(outDir, REQUEST_HISTORY_FILENAME);
+  const targetPath = getRequestHistoryPath(outDir);
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
   const tmpPath = `${targetPath}.tmp`;
   await fs.writeFile(tmpPath, `${JSON.stringify(file, null, 2)}\n`, 'utf8');
   await fs.rename(tmpPath, targetPath);
+  await fs.rm(toLongFsPath(path.join(outDir, REQUEST_HISTORY_FILENAME)), { force: true }).catch(() => undefined);
   return sumRequestBuckets(file.buckets);
 }
 
@@ -227,9 +311,23 @@ export async function addRequestHistoryDelta(
  * Never stores credentials, cookies, usernames, or session tokens.
  */
 export async function loadSiteProbeCache(outDir: string, baseUrl: string): Promise<SiteProbe | null> {
+  const primaryPath = getSiteCachePath(outDir);
+  const legacyPath = toLongFsPath(path.join(outDir, SITE_CACHE_FILENAME));
   try {
-    const raw = await fs.readFile(path.join(outDir, SITE_CACHE_FILENAME), 'utf8');
+    let raw: string;
+    let migratedFromLegacy = false;
+    try {
+      raw = await fs.readFile(primaryPath, 'utf8');
+    } catch {
+      raw = await fs.readFile(legacyPath, 'utf8');
+      migratedFromLegacy = true;
+    }
     const parsed = JSON.parse(raw) as Record<string, SiteProbe>;
+    if (migratedFromLegacy && parsed && typeof parsed === 'object') {
+      await fs.mkdir(path.dirname(primaryPath), { recursive: true }).catch(() => undefined);
+      await fs.writeFile(primaryPath, `${JSON.stringify(parsed, null, 2)}\n`, 'utf8').catch(() => undefined);
+      await fs.rm(legacyPath, { force: true }).catch(() => undefined);
+    }
     const entry = parsed?.[baseUrl];
     if (entry && entry.baseUrl === baseUrl) {
       return entry;
@@ -241,11 +339,11 @@ export async function loadSiteProbeCache(outDir: string, baseUrl: string): Promi
 }
 
 export async function saveSiteProbeCache(outDir: string, probe: SiteProbe): Promise<void> {
-  await fs.mkdir(outDir, { recursive: true });
-  const targetPath = path.join(outDir, SITE_CACHE_FILENAME);
+  const targetPath = getSiteCachePath(outDir);
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
   let all: Record<string, SiteProbe> = {};
   try {
-    const raw = await fs.readFile(targetPath, 'utf8');
+    const raw = await readFileWithLegacyFallback(targetPath, toLongFsPath(path.join(outDir, SITE_CACHE_FILENAME)));
     const parsed = JSON.parse(raw) as unknown;
     if (parsed && typeof parsed === 'object') {
       all = parsed as Record<string, SiteProbe>;
@@ -268,6 +366,7 @@ export async function saveSiteProbeCache(outDir: string, probe: SiteProbe): Prom
   const tmpPath = `${targetPath}.tmp`;
   await fs.writeFile(tmpPath, `${JSON.stringify(all, null, 2)}\n`, 'utf8');
   await fs.rename(tmpPath, targetPath);
+  await fs.rm(toLongFsPath(path.join(outDir, SITE_CACHE_FILENAME)), { force: true }).catch(() => undefined);
 }
 
 export interface CourseAuditEntry {
@@ -280,6 +379,11 @@ export interface CourseAuditEntry {
   localPath: string;
   /** Original server filename when known (used for local format upgrades without re-downloading). */
   originalFilename?: string;
+  /** Original Moodle hierarchy metadata (used for lossless 0-request offline reformatting). */
+  sectionTitle?: string;
+  subsectionTitle?: string;
+  orderIndex?: number;
+  isMetaFile?: boolean;
   status: 'downloaded' | 'skipped' | 'failed';
   sizeBytes: number;
   contentHash?: string;
@@ -314,6 +418,7 @@ export interface CourseAuditFile {
   baseUrl: string;
   courseId: number;
   courseName: string;
+  courseShortName?: string;
   courseFolder: string;
   source: 'ajax' | 'dom';
   updatedAt: string;
@@ -334,12 +439,15 @@ export interface CourseAuditFile {
 }
 
 export function getCourseAuditPath(outDir: string, courseFolder: string): string {
-  return path.join(outDir, courseFolder, COURSE_AUDIT_FILENAME);
+  const safeKey = sanitizeSegment(courseFolder, { maxLength: 100, fallback: 'course' });
+  return toLongFsPath(path.join(outDir, AUDITS_DIRNAME, 'courses', `${safeKey}.audit.json`));
 }
 
 export async function loadCourseAudit(outDir: string, courseFolder: string): Promise<CourseAuditFile | null> {
   try {
-    const raw = await fs.readFile(getCourseAuditPath(outDir, courseFolder), 'utf8');
+    const primary = getCourseAuditPath(outDir, courseFolder);
+    const legacy = toLongFsPath(path.join(outDir, courseFolder, COURSE_AUDIT_FILENAME));
+    const raw = await readFileWithLegacyFallback(primary, legacy);
     const parsed = JSON.parse(raw) as Partial<CourseAuditFile>;
     if (parsed && parsed.version === 1 && parsed.items && typeof parsed.items === 'object') {
       // Drop entries whose localPath could escape the course folder (tampered/corrupt file).
@@ -358,17 +466,18 @@ export async function loadCourseAudit(outDir: string, courseFolder: string): Pro
 }
 
 export async function saveCourseAudit(outDir: string, courseFolder: string, audit: CourseAuditFile): Promise<void> {
-  const dir = path.join(outDir, courseFolder);
-  await fs.mkdir(dir, { recursive: true });
+  const targetPath = getCourseAuditPath(outDir, courseFolder);
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
   audit.updatedAt = new Date().toISOString();
-  const targetPath = path.join(dir, COURSE_AUDIT_FILENAME);
   const tmpPath = `${targetPath}.tmp`;
   await fs.writeFile(tmpPath, `${JSON.stringify(audit, null, 2)}\n`, 'utf8');
   await fs.rename(tmpPath, targetPath);
+  // Remove legacy `<Course>/_audit.json` so the Obsidian vault stays clean.
+  await fs.rm(toLongFsPath(path.join(outDir, courseFolder, COURSE_AUDIT_FILENAME)), { force: true }).catch(() => undefined);
 }
 
 export function getManifestPath(outDir: string): string {
-  return path.join(outDir, MANIFEST_FILENAME);
+  return toLongFsPath(path.join(outDir, AUDITS_DIRNAME, 'manifest.json'));
 }
 
 export function createEmptyManifest(baseUrl: string): ArchiveManifest {
@@ -401,8 +510,9 @@ function filterSafeManifestEntries(entries: Record<string, ManifestEntry>): Reco
 
 export async function loadManifest(outDir: string, baseUrl: string): Promise<ArchiveManifest> {
   const filePath = getManifestPath(outDir);
+  const legacyPath = toLongFsPath(path.join(outDir, MANIFEST_FILENAME));
   try {
-    const raw = await fs.readFile(filePath, 'utf8');
+    const raw = await readFileWithLegacyFallback(filePath, legacyPath);
     const parsed = JSON.parse(raw) as Partial<ArchiveManifest>;
     if (parsed && parsed.version === 1 && parsed.entries && typeof parsed.entries === 'object') {
       return {
@@ -420,12 +530,13 @@ export async function loadManifest(outDir: string, baseUrl: string): Promise<Arc
 }
 
 export async function saveManifest(outDir: string, manifest: ArchiveManifest): Promise<void> {
-  await fs.mkdir(outDir, { recursive: true });
-  manifest.updatedAt = new Date().toISOString();
   const targetPath = getManifestPath(outDir);
+  await fs.mkdir(path.dirname(targetPath), { recursive: true });
+  manifest.updatedAt = new Date().toISOString();
   const tmpPath = `${targetPath}.tmp`;
   await fs.writeFile(tmpPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   await fs.rename(tmpPath, targetPath);
+  await fs.rm(toLongFsPath(path.join(outDir, MANIFEST_FILENAME)), { force: true }).catch(() => undefined);
 }
 
 export function upsertManifestEntry(manifest: ArchiveManifest, entry: ManifestEntry): void {

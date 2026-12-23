@@ -18,7 +18,10 @@ __pycache__/
 config.json
 moodle_state.db
 Cookies.txt
+Cookies*.txt
 responses.log
+.moodle-archiver-profiles.json
+.audits/
 .moodle-archiver-manifest.json
 .moodle-archiver-site-cache.json
 .moodle-archiver-requests.json

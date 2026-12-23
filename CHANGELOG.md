@@ -7,6 +7,70 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.0.21] — 2026-12-23
+### Fixed
+- **Duplicate course folders on course rename / short alias (`src/downloader.ts`, `src/manifest.ts`):**
+  - `syncCourses()` now tracks each synced course's previous top-level folder names (from existing audits and manifest entries) and purges superseded files, old `<Folder> Index.md` files, legacy `_audit.json`, and empty previous course directories when a course is renamed or given a short alias (including under `--force`).
+  - `loadSiteProbeCache()` automatically migrates legacy root `.moodle-archiver-site-cache.json` into `.audits/site-cache.json` on load.
+- **CLI preference hydration (`src/cli.ts`):**
+  - `cleanup`, `dry-run`, and `sync` now restore all saved `naming` fields (`courseAliases`, `folderTemplate`, `verbosity`, `shortenWeekLabels`, `customTemplate`, etc.) from `.audits/settings.json` unless explicitly overridden by CLI flags.
+- **Real-world Moodle HTML → Markdown curveballs (`src/html.ts`):**
+  - Word `<p class="CodeBlock">` paragraphs (even single-line commands like `npm init -y` and multi-line code blocks wrapped inside Word 1×1 shaded layout `<table>` boxes) now unwrap and merge into clean, language-tagged fenced code blocks instead of splitting mid-block or rendering as 1-column tables.
+  - Real HTML data tables (including standard `<th>` tables and Word `MsoTableGrid` tables) now convert into clean GFM Markdown tables (`| Col | ... |`), and `isCodeLikeLine()` no longer mistakes GFM table rows for ASCII trees.
+  - Unwraps `<strong>`/`<em>` nested inside `<code>` so `<code><strong>public/index.html</strong></code>` renders as `` `public/index.html` `` instead of `` `**public/index.html**` ``.
+- Added offline regression test #52 → **52/52**.
+
+## [1.0.20] — 2026-12-23
+### Added
+- **Offline Raw-HTML Markdown Re-rendering (`scanCourseFromRawHtml()` in `src/scanner.ts`, `cleanExistingArchive()` in `src/cleanup.ts`, GUI & CLI):**
+  - `Clean & Reformat` now replays cached Moodle HTML/JSON snapshots from `<outDir>/.audits/raw-html/course-<id>/` through the live `scanCourse()` HTML→Markdown pipeline with **0 Moodle HTTP requests** (including multi-chapter `book-<id>-ch-<chId>.html` capture).
+  - Re-renders existing Markdown files (`page`, `assign`, `forum`, `book`, `quiz`, `lesson`, `workshop`, `label`) in place whenever parser or cleanup improvements change the output, keeping `manifest.json` and per-course audit hashes/sizes/dates in sync so subsequent syncs still issue 0 extra downloads.
+  - Reports `markdownRerendered` count in GUI, CLI `clean`, and server logs; verified with server-closed offline replay test (`51/51`).
+
+## [1.0.19] — 2026-12-23
+### Added
+- **Centralized `.audits/` metadata directory (`src/manifest.ts`, `src/cleanup.ts`, `src/profiles.ts`, `.gitignore`):**
+  - Stores all tool metadata inside `<outDir>/.audits/` (`manifest.json`, `site-cache.json`, `requests.json`, `settings.json`, `courses/<Course>.audit.json`) so Obsidian vaults stay completely free of `_audit.json` / `.moodle-archiver-*.json` clutter and ZIP exports exclude `.audits/` automatically.
+  - Transparently reads legacy root `.moodle-archiver-*.json` and `<Course>/_audit.json` files and migrates them cleanly into `.audits/` on save.
+- **Exact raw Moodle HTML snapshots in `.audits/raw-html/course-<id>/` (`src/scanner.ts`, `src/manifest.ts`):**
+  - Captures exact fetched Moodle HTML pages (`course.html`, `state.json`, `page-<id>.html`, `forum-<id>.html`, `forum-<id>-d-<discId>.html`, `assign-<id>.html`, `folder-<id>.html`, `book-<id>.html`, `lesson-<id>-p-<n>.html`, `workshop-<id>.html`, `quiz-<id>.html`) with **0 extra HTTP requests** and all live `sesskey` tokens redacted (`[REDACTED]`) for offline inspection and parser debugging.
+- Added 1 offline test → **51/51**.
+
+## [1.0.18] — 2026-12-23
+### Added
+- **Multi-Moodle Site Profiles (`src/profiles.ts`, `.moodle-archiver-profiles.json`, CLI `profiles` + `--profile <id>`, GUI Site Profile switcher):**
+  - Supports multiple Moodle sites with **strictly separate Obsidian vaults** (`courses/<site-slug>/` or any custom folder), isolated per-site credentials (`.env.<id>` / `Cookies-<id>.txt`), isolated manifests / `_audit.json` / request history / site probe caches, and **shared toolset defaults** (root `.moodle-archiver-settings.json`, with optional per-site override).
+  - Switching profiles in the GUI (`POST /api/profiles/select`) cleanly resets the in-memory `MoodleClient`, `CookieJar`, courses, and scan state (blocked `409` while syncing).
+- **Flat-Archive Auto-Updater / Migration System (`detectFlatArchive()`, `migrateFlatCoursesToSiteFolder()`, CLI `profiles migrate`, GUI `Organize into Site Folder`):**
+  - Detects legacy flat archives pulled directly into `courses/` (with no site parent folder) and migrates course folders, `Moodle Archive Index.md`, `.moodle-archiver-manifest.json` (rewriting `savedPath` for 0-re-download re-sync), `.moodle-archiver-site-cache.json`, `.moodle-archiver-requests.json`, and `.obsidian/` cleanly into `courses/<site-slug>/` with **0 Moodle HTTP requests** — promoting existing `.moodle-archiver-settings.json` to shared root defaults.
+  - Triggers automatically whenever a new site profile is added while a flat `courses/` archive is present.
+- **Cross-origin manifest safety guard (`src/downloader.ts`):** Refuses to sync a different Moodle `baseUrl` into an `outDir` whose `.moodle-archiver-manifest.json` already belongs to another site.
+- **Opt-in week shortening & multi-week `X+n` support (`src/naming.ts`, CLI `--shorten-weeks`, GUI checkbox):** Moved `Week XX` → `WXX` shortening to an explicit opt-in (`shortenWeekLabels`, default `false`), supporting arbitrary multi-week chains (`Week 3 & Week 6`, `Weeks 3, 4 & 5`, `Week 3-6`) and respecting `naming.separator`, plus a live custom-template typo guardrail (`validateCustomTemplate()`).
+- **Unified Path & Filename Schema Builder + per-course Short Alias with auto-shorten (`src/naming.ts`, `src/gui/index.html`, `src/server.ts`):**
+  - Replaced legacy GUI dropdowns (`File Name Source`, `Course Label`, `Index Padding`, `Separator`, and legacy layered checkboxes) with paired **Folder Schema** (`folderTemplate`) and **Filename Schema** (`customTemplate`) inputs, inline token modifiers (`{course_short}`, `{orig}`, `{index:3}`, `:short`, `:40`), clickable `+ Add` token chips, and one-click presets.
+  - Added per-course custom **Short Alias** inputs (`courseAliases`) right inside the GUI Courses list with a one-click **`Shorten`** button (`POST /api/naming/shorten-course` / `suggestShortCourseAlias()`) that strips year/term/degree boilerplate while protecting proper nouns and acronyms (`NVidia`, `PyTorch`, `CUDA`, `AI`).
+- **Real-world Moodle 4.5 & Word-paste curveball fixes (`src/scanner.ts`, `src/html.ts`):**
+  - Fixed doubled forum posts caused by nested `article.forum-post-container > .forumpost` matching in Moodle 4.5, and stripped `Number of replies: N` chrome from forum posts.
+  - Removed redundant bottom `.modified` (`Last modified: ...`) footers from `mod_page` bodies since the date is already in the top header.
+  - Collapsed redundant leading subfolders inside `mod_folder` when the subfolder name duplicates the parent `mod_folder` activity name (e.g. `01 Technical Demonstration/Technical Demonstration/` → `01 Technical Demonstration/`).
+  - Upgraded `htmlToMarkdown()` to merge consecutive Word-pasted monospace `<p>` paragraphs into fenced `<pre><code>` blocks, and upgraded `cleanMarkdownBodyText()` to convert Word fake bullets (`·         Item`) into tight `- Item` lists, tighten loose `1.     Item` numbered lists, and fence double-spaced unfenced HTML/JSON/JS/tree code blocks.
+- Added 4 offline tests → **50/50**.
+
+## [1.0.17] — 2026-12-23
+### Added
+- **4-Level Path Verbosity Naming Schema (`NamingVerbosity`: `full` | `balanced` | `compact` | `minimal`, CLI `--verbosity`, GUI `Path Verbosity` selector):**
+  - **`full`** (default): Unchanged full course/section/file titles (120-char cap).
+  - **`balanced`**: Strips redundant parent course/week prefixes from child filenames and applies clean word-boundary caps (`64`/`80` chars, index label `48` chars).
+  - **`compact`**: Shortens `Week XX` → `WXX - ` (always separated by `" - "` for readability), uses course `shortname` for course folders, applies conservative academic abbreviations (`Intro`, `Lec`, `Assign`, `Assess`, `Tut`, `Wkshp`, `Slides`, `Doc`, `Sem`, etc.) while protecting `CODE_DATA_EXTENSIONS`, and caps segments (`44`/`56` chars, index label `32` chars).
+  - **`minimal`**: Applies all `compact` rules plus drops filler words and tightens word-boundary caps (`28`/`40` chars, index label `24` chars) for shortest Windows-friendly paths — while `<Section> Index.md` keeps displaying full original Moodle titles.
+- **Lossless 0-request offline reformatting via `_audit.json` metadata (`src/cleanup.ts`, `src/manifest.ts`, `src/downloader.ts`):**
+  - Persists `courseShortName`, `sectionTitle`, `subsectionTitle`, `orderIndex`, and `isMetaFile` in `_audit.json` so `cleanExistingArchive()` (GUI **Format & Clean Local Files (Offline)** / CLI `cleanup`) can reformat existing archives across any verbosity level or naming setting **in either direction** (`full` ↔ `balanced` ↔ `compact` ↔ `minimal`) with **0 Moodle HTTP requests**, updating `* Index.md` links (preserving ` · *<Date>*` and duplicate badges) and syncing `formatSignature` so subsequent live re-syncs skip unchanged files.
+
+### Improved
+- **Windows long-path (`> 260 chars`) resilience (`src/paths.ts`, `src/manifest.ts`, `src/cleanup.ts`, `src/downloader.ts`, `src/zip.ts`, `src/obsidian.ts`):** Added `toLongFsPath()` and `stripLongPathPrefix()`, normalized `isPathInside()` around `\\?\` / `\\?\UNC\`, and routed all directory walks, renames, ZIP reads/writes, and manifest/audit I/O through `toLongFsPath()` on Windows.
+- **Enhanced custom filename templates & clickable GUI presets (`src/naming.ts`, `src/gui/index.html`):** Added `{week}` (`{week_no}` / `{week no.}`), `{file}` (alias for `{title}`), and `{date}` (`YYYY-MM-DD`) tokens with smart empty-token collapsing (e.g. `{course} - W{week} - {file}` renders `AI101 - W01 - Lecture 1 Slides.pdf` in week sections and cleanly collapses to `AI101 - Course Syllabus.pdf` in non-week sections), plus one-click preset buttons and a 4th non-week sample in the live preview.
+- Added 3 offline tests → **46/46**.
+
 ## [1.0.16] — 2026-12-23
 ### Added
 - **Moodle creation/upload/modified dates across Index files, Markdown exports & metadata (`src/html.ts`, `src/scanner.ts`, `src/obsidian.ts`, `src/downloader.ts`, `src/manifest.ts`):**

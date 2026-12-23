@@ -14,6 +14,66 @@ const turndown = new TurndownService({
 // Strip non-content boilerplate when exporting Moodle HTML to Markdown.
 turndown.remove(['script', 'style', 'noscript']);
 
+// Convert real HTML data tables (including Word MsoTableGrid tables without <thead>/<th>) into GFM Markdown tables.
+// Single-cell layout tables (e.g. Word shaded code/callout boxes) or tables containing <pre> code blocks are unwrapped cleanly.
+turndown.addRule('gfmTable', {
+  filter: 'table',
+  replacement(_content, node) {
+    const tableEl = node as unknown as { querySelectorAll?: (s: string) => ArrayLike<any> };
+    if (!tableEl.querySelectorAll) return _content;
+    const rawRows = Array.from(tableEl.querySelectorAll('tr'));
+    const hasPreBlock = Array.from(tableEl.querySelectorAll('pre')).length > 0;
+    const rawCellCounts = rawRows.map((tr) => Array.from((tr.querySelectorAll?.('th, td') ?? []) as ArrayLike<any>).length);
+    const maxCols = rawCellCounts.length > 0 ? Math.max(...rawCellCounts) : 0;
+
+    // Unwrap 1-column layout boxes (Word code boxes / callout boxes) or any table wrapping <pre> blocks.
+    if (maxCols <= 1 || hasPreBlock) {
+      const blocks: string[] = [];
+      for (const tr of rawRows) {
+        const cells = Array.from((tr.querySelectorAll?.('th, td') ?? []) as ArrayLike<any>);
+        for (const cell of cells) {
+          const inner = typeof cell.innerHTML === 'string' ? cell.innerHTML : String(cell.textContent ?? '');
+          const md = turndown.turndown(inner).trim();
+          if (md) blocks.push(md);
+        }
+      }
+      return blocks.length > 0 ? `\n\n${blocks.join('\n\n')}\n\n` : '';
+    }
+
+    const rows: string[][] = [];
+    for (const tr of rawRows) {
+      const cells = Array.from((tr.querySelectorAll?.('th, td') ?? []) as ArrayLike<any>);
+      if (cells.length === 0) continue;
+      const rendered = cells.map((cell) => {
+        const inner = typeof cell.innerHTML === 'string' ? cell.innerHTML : String(cell.textContent ?? '');
+        const md = turndown
+          .turndown(inner)
+          .replace(/\u00A0/g, ' ')
+          .replace(/\r?\n+/g, ' ')
+          .replace(/\s{2,}/g, ' ')
+          .replace(/\|/g, '\\|')
+          .trim();
+        return md;
+      });
+      if (rendered.some((c) => c.length > 0)) {
+        rows.push(rendered);
+      }
+    }
+    if (rows.length === 0) return '';
+    const colCount = Math.max(...rows.map((r) => r.length));
+    if (colCount === 0) return '';
+    const padRow = (r: string[]) => {
+      const out = r.slice(0, colCount);
+      while (out.length < colCount) out.push('');
+      return `| ${out.join(' | ')} |`;
+    };
+    const header = padRow(rows[0]!);
+    const sep = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+    const body = rows.slice(1).map(padRow);
+    return `\n\n${[header, sep, ...body].join('\n')}\n\n`;
+  },
+});
+
 export function sha1(text: string): string {
   return crypto.createHash('sha1').update(text, 'utf8').digest('hex');
 }
@@ -71,15 +131,45 @@ function mapOutsideInlineCode(line: string, fn: (segment: string) => string): st
   return out;
 }
 
+function isCodeLikeLine(line: string): boolean {
+  const t = line.trim();
+  if (!t) return false;
+  if (/^<!DOCTYPE\b/i.test(t)) return true;
+  if (/^<\/?[a-z][a-z0-9-]*(?:\s+[^>]*)?\/?>$/i.test(t)) return true;
+  if (/^<[a-z][a-z0-9-]*\b[^>]*>.*<\/[a-z][a-z0-9-]*>$/i.test(t)) return true;
+  if (/^<[a-z][a-z0-9-]*\b[^>]*$/.test(t) || /^[a-z-]+\s*=\s*"[^"]*"\s*\/?>$/i.test(t)) return true;
+  if (/^[\[\]{}(),;]+$/.test(t)) return true;
+  if (/^"[^"]+"\s*:\s*/.test(t)) return true;
+  if (/^(?:const|let|var|function|async\s+function|class|import|export|return|await|if\s*\(|else\b|try\s*\{|catch\s*\(|for\s*\(|while\s*\(|switch\s*\(|app\.(?:get|post|put|delete|use|listen)\s*\(|document\.|window\.|console\.|fetch\s*\(|navigator\.|self\.)/.test(t)) {
+    return true;
+  }
+  if (/^(?:\|\s*$|\|--\s|\|\s+\|--\s|├──|└──|│)/.test(t)) return true;
+  return false;
+}
+
+function guessFenceLang(codeLines: string[]): string {
+  const joined = codeLines.join('\n');
+  if (/<!DOCTYPE\b|<html\b|<head\b|<body\b|<form\b|<script\b|<button\b|<div\b|<input\b|<video\b|<canvas\b/i.test(joined)) return 'html';
+  if (/^\s*[\[{]/.test(joined) && /"[^"]+"\s*:/.test(joined) && !/\b(?:const|let|var|function)\b/.test(joined)) return 'json';
+  if (/\b(?:const|let|var|async\s+function|function\s+\w+|app\.(?:get|post|use)|console\.log|document\.|fetch\s*\(|indexedDB\.)\b/.test(joined)) {
+    return 'js';
+  }
+  if (/^\s*(?:npm|npx|pnpm|yarn|node|cd|mkdir|git|pip|python|curl)\s+/m.test(joined) && !/[{};]/.test(joined)) {
+    return 'bash';
+  }
+  return '';
+}
+
 /**
  * Conservatively clean Markdown body formatting artifacts (NBSP, blank-line trailing spaces,
- * loose Turndown list markers, escaped numbered dots inside bold/headings) while preserving
- * fenced code blocks, inline code spans, and intentional 2-space hard line breaks.
+ * loose Turndown list markers, Word-pasted fake bullets & double-spaced unfenced code blocks,
+ * escaped numbered dots inside bold/headings) while preserving existing fenced code blocks,
+ * inline code spans, and intentional 2-space hard line breaks.
  */
 export function cleanMarkdownBodyText(markdown: string): string {
   if (!markdown) return markdown;
   const lines = markdown.replace(/\r\n/g, '\n').split('\n');
-  const out: string[] = [];
+  const normalized: string[] = [];
   let fenceChar: '`' | '~' | null = null;
   let fenceLen = 0;
   let consecutiveBlanks = 0;
@@ -87,7 +177,7 @@ export function cleanMarkdownBodyText(markdown: string): string {
   for (const rawLine of lines) {
     const fenceMatch = rawLine.match(/^ {0,3}(`{3,}|~{3,})/);
     if (fenceChar) {
-      out.push(rawLine);
+      normalized.push(rawLine);
       const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}\\s*$`);
       if (closeRe.test(rawLine)) {
         fenceChar = null;
@@ -99,7 +189,7 @@ export function cleanMarkdownBodyText(markdown: string): string {
     if (fenceMatch?.[1]) {
       fenceChar = fenceMatch[1][0] as '`' | '~';
       fenceLen = fenceMatch[1].length;
-      out.push(rawLine);
+      normalized.push(rawLine);
       consecutiveBlanks = 0;
       continue;
     }
@@ -117,12 +207,15 @@ export function cleanMarkdownBodyText(markdown: string): string {
       return s;
     });
 
-    // Collapse Turndown's loose "-   Item" bullet spacing -> "- Item".
+    // Convert Word-pasted fake bullets ("·         Item" or "•     Item") into standard Markdown "- Item".
+    line = line.replace(/^(\s*)[·•▪◦]\s{2,}(?=\S)/, '$1- ');
+    // Collapse Turndown's loose "-   Item" bullet spacing -> "- Item" and "1.     Item" -> "1. Item".
     line = line.replace(/^(\s*[-*+]) {2,}/, '$1 ');
+    line = line.replace(/^(\s*\d+\.) {2,}/, '$1 ');
 
     if (/^[ \t]*$/.test(line)) {
       consecutiveBlanks += 1;
-      if (consecutiveBlanks <= 1) out.push('');
+      if (consecutiveBlanks <= 1) normalized.push('');
       continue;
     }
 
@@ -134,7 +227,84 @@ export function cleanMarkdownBodyText(markdown: string): string {
     } else if (/ $/.test(line)) {
       line = line.slice(0, -1);
     }
+    normalized.push(line);
+  }
+
+  // Second pass (outside fenced code blocks):
+  //  1. Tighten blank lines between consecutive simple list items ("- " or "1. ").
+  //  2. Detect & fence Word-pasted double-spaced unfenced code blocks (3+ code-like lines).
+  const out: string[] = [];
+  fenceChar = null;
+  fenceLen = 0;
+  let i = 0;
+  while (i < normalized.length) {
+    const line = normalized[i]!;
+    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (fenceChar) {
+      out.push(line);
+      const closeRe = new RegExp(`^ {0,3}${fenceChar}{${fenceLen},}\\s*$`);
+      if (closeRe.test(line)) {
+        fenceChar = null;
+        fenceLen = 0;
+      }
+      i += 1;
+      continue;
+    }
+    if (fenceMatch?.[1]) {
+      fenceChar = fenceMatch[1][0] as '`' | '~';
+      fenceLen = fenceMatch[1].length;
+      out.push(line);
+      i += 1;
+      continue;
+    }
+
+    // Tighten blank line separating two consecutive list items.
+    if (
+      line === '' &&
+      out.length > 0 &&
+      i + 1 < normalized.length &&
+      /^\s*(?:[-*+]|\d+\.)\s+/.test(out[out.length - 1]!) &&
+      /^\s*(?:[-*+]|\d+\.)\s+/.test(normalized[i + 1]!)
+    ) {
+      i += 1;
+      continue;
+    }
+
+    // Detect a run of >= 3 code-like lines (possibly separated by single blank lines from Word <p> pasting).
+    if (isCodeLikeLine(line)) {
+      const blockLines: string[] = [];
+      let j = i;
+      let codeCount = 0;
+      while (j < normalized.length) {
+        const cur = normalized[j]!;
+        if (cur === '') {
+          if (j + 1 < normalized.length && isCodeLikeLine(normalized[j + 1]!)) {
+            j += 1;
+            continue;
+          }
+          break;
+        }
+        if (/^ {0,3}(?:`{3,}|~{3,})/.test(cur)) break;
+        if (isCodeLikeLine(cur) || (/^ {2,}\S/.test(cur) && codeCount > 0)) {
+          blockLines.push(cur);
+          if (isCodeLikeLine(cur)) codeCount += 1;
+          j += 1;
+          continue;
+        }
+        break;
+      }
+      if (codeCount >= 3) {
+        const lang = guessFenceLang(blockLines);
+        out.push(`\`\`\`${lang}`);
+        out.push(...blockLines);
+        out.push('```');
+        i = j;
+        continue;
+      }
+    }
+
     out.push(line);
+    i += 1;
   }
 
   return `${out.join('\n').trim()}\n`;
@@ -232,6 +402,93 @@ export function htmlToMarkdown(
 
   const $ = cheerio.load(rawHtml, null, false);
   $('script, style, noscript, .accesshide, input[type="hidden"]').remove();
+
+  // Unwrap bold/italic tags nested inside <code> so Turndown doesn't emit `**filename**`.
+  $('code strong, code b, code em, code i').each((_, el) => {
+    $(el).replaceWith($(el).contents());
+  });
+
+  // Normalize excessive blank lines inside existing <pre><code> blocks.
+  $('pre code').each((_, el) => {
+    const raw = $(el).text().replace(/\r\n/g, '\n').replace(/\u00A0/g, ' ');
+    const cleaned = raw.replace(/\n{3,}/g, '\n\n').replace(/^\n+|\n+$/g, '');
+    $(el).text(cleaned);
+  });
+
+  // Merge consecutive Word/Moodle code-block or monospace-styled <p> paragraphs
+  // (e.g. <p class="CodeBlock"> or Consolas/Courier New) into a real <pre><code> block
+  // so pasted code isn't double-spaced or split mid-block.
+  const MONO_FONT_RE = /font-family\s*:[^;]*(?:consolas|courier|monaco|menlo|monospace)/i;
+  const CODE_CLASS_RE = /\b(?:code|codeblock|msocode|code-line|sourcecode)\b/i;
+  const isCodeClassPara = (el: any): boolean => {
+    if (!el || el.type !== 'tag' || (el.name !== 'p' && el.name !== 'div')) return false;
+    const node = $(el);
+    if (node.find('p, div, table, ul, ol, h1, h2, h3, h4, img').length > 0) return false;
+    return CODE_CLASS_RE.test(node.attr('class') ?? '');
+  };
+  const isMonoPara = (el: any): boolean => {
+    if (!el || el.type !== 'tag' || (el.name !== 'p' && el.name !== 'div')) return false;
+    const node = $(el);
+    if (node.find('p, div, table, ul, ol, h1, h2, h3, h4, img').length > 0) return false;
+    if (CODE_CLASS_RE.test(node.attr('class') ?? '')) return true;
+    const ownStyle = node.attr('style') ?? '';
+    if (MONO_FONT_RE.test(ownStyle)) return true;
+    const children = node.children();
+    if (children.length > 0 && children.toArray().every((c) => MONO_FONT_RE.test($(c).attr('style') ?? '') || c.name === 'code')) {
+      return true;
+    }
+    return false;
+  };
+  $('p, div').each((_, el) => {
+    if (!isMonoPara(el) || !el.parent) return;
+    const explicitClass = isCodeClassPara(el);
+    const group: any[] = [el];
+    let cur = el.next;
+    while (cur) {
+      if (cur.type === 'text' && !$(cur).text().trim()) {
+        cur = cur.next;
+        continue;
+      }
+      if (isMonoPara(cur)) {
+        group.push(cur);
+        cur = cur.next;
+        continue;
+      }
+      break;
+    }
+    if (group.length >= 2 || explicitClass) {
+      const rawLines: string[] = [];
+      for (const n of group) {
+        // Preserve explicit <br> line breaks inside <p class="Code"> / <p class="CodeBlock"> before calling .text().
+        $(n).find('br').replaceWith('\n');
+        const text = $(n).text().replace(/\r\n/g, '\n').replace(/\u00A0/g, ' ');
+        for (const sub of text.split('\n')) {
+          rawLines.push(sub.replace(/[ \t]+$/g, ''));
+        }
+      }
+      // Collapse runs of multiple blank lines inside Word CodeBlock paragraphs and trim leading/trailing blanks.
+      const collapsed: string[] = [];
+      let blankRun = 0;
+      for (const ln of rawLines) {
+        if (!ln.trim()) {
+          blankRun += 1;
+          if (collapsed.length > 0 && blankRun <= 1) collapsed.push('');
+        } else {
+          blankRun = 0;
+          collapsed.push(ln);
+        }
+      }
+      while (collapsed.length > 0 && !collapsed[collapsed.length - 1]!.trim()) collapsed.pop();
+      if (collapsed.length === 0) {
+        for (const n of group) $(n).remove();
+        return;
+      }
+      const lang = guessFenceLang(collapsed);
+      const classAttr = lang ? ` class="language-${lang}"` : '';
+      $(group[0]).replaceWith(`<pre><code${classAttr}>${escapeHtml(collapsed.join('\n'))}</code></pre>`);
+      for (const extra of group.slice(1)) $(extra).remove();
+    }
+  });
 
   if (baseUrl) {
     $('a[href]').each((_, el) => {

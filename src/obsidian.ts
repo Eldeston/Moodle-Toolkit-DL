@@ -1,9 +1,16 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { cleanHeadingTitle, formatMoodleDateShort, htmlToMarkdown } from './html.js';
-import { fixGluedAcademicPrefixes, resolveCleanupSettings } from './naming.js';
+import {
+  fixGluedAcademicPrefixes,
+  getVerbosityProfile,
+  resolveCleanupSettings,
+  resolveCourseFolderName,
+  resolveNamingSettings,
+  trimStemAtWordBoundary,
+} from './naming.js';
 import { joinRelativePath, sanitizeSegment, toFsPath } from './paths.js';
-import type { ArchiveItem, CleanupSettings, CourseScanResult, CourseSectionNode } from './types.js';
+import type { ArchiveItem, CleanupSettings, CourseScanResult, CourseSectionNode, NamingSettings, NamingVerbosity } from './types.js';
 
 /** Legacy fixed index name (pre-v1.0.3); removed automatically when a named index is written. */
 export const LEGACY_INDEX_FILENAME = '_Index.md';
@@ -17,9 +24,12 @@ export const ROOT_INDEX_FILENAME = 'Moodle Archive Index.md';
 /**
  * Build a descriptive index filename from its folder label, e.g.
  * "AI Systems" -> "AI Systems Index.md", "01 Week 1" -> "01 Week 1 Index.md".
+ * Respects verbosity label length caps so index filenames stay concise on deep paths.
  */
-export function indexFileName(folderLabel: string): string {
-  const label = sanitizeSegment(folderLabel, { maxLength: 110, fallback: 'Course' });
+export function indexFileName(folderLabel: string, verbosity: NamingVerbosity = 'full'): string {
+  const maxLen = getVerbosityProfile(verbosity).indexLabelMaxLength;
+  const trimmed = verbosity !== 'full' ? trimStemAtWordBoundary(folderLabel, maxLen) : folderLabel;
+  const label = sanitizeSegment(trimmed, { maxLength: maxLen, fallback: 'Course' });
   return `${label} Index.md`;
 }
 
@@ -222,6 +232,7 @@ export interface GeneratedIndexFile {
 }
 
 export interface BuildIndexesOptions {
+  naming?: Partial<NamingSettings>;
   cleanup?: Partial<CleanupSettings>;
   /** Optional per-item read-only note (e.g. "same file as 05 Week 03" or "linked to 05 Week 03"). */
   duplicateNotes?: Map<string, string>;
@@ -241,6 +252,7 @@ export function buildObsidianIndexes(
   actualPaths: Map<string, string> = new Map(),
   options: BuildIndexesOptions = {},
 ): GeneratedIndexFile[] {
+  const naming = resolveNamingSettings(options.naming);
   const cleanup = resolveCleanupSettings(options.cleanup);
   const duplicateNotes = options.duplicateNotes;
   const itemDates = options.itemDates;
@@ -250,8 +262,15 @@ export function buildObsidianIndexes(
 
   for (const scan of scans) {
     const courseDisplayTitle = formatIndexHeading(scan.course.fullname, cleanup);
-    const courseFolder = sanitizeSegment(scan.course.fullname, { fallback: `course-${scan.course.id}` });
-    const courseIndexRel = joinRelativePath([courseFolder, indexFileName(courseFolder)]);
+    const courseFolder = resolveCourseFolderName(
+      scan.course.fullname,
+      scan.course.shortname,
+      naming,
+      cleanup,
+      `course-${scan.course.id}`,
+      scan.course.id,
+    );
+    const courseIndexRel = joinRelativePath([courseFolder, indexFileName(courseFolder, naming.verbosity)]);
     const courseMoodleUrl = scan.course.viewUrl || `${baseUrl}/course/view.php?id=${scan.course.id}`;
     const courseAssessments = collectAssessments(scan, courseFolder, actualPaths);
     if (courseAssessments.length > 0) {
@@ -285,7 +304,7 @@ export function buildObsidianIndexes(
 
     const sectionById = new Map(scan.sections.map((s) => [s.id, s]));
     const sectionIndexRel = (pathParts: string[]): string =>
-      joinRelativePath([courseFolder, ...pathParts, indexFileName(pathParts[pathParts.length - 1] ?? courseFolder)]);
+      joinRelativePath([courseFolder, ...pathParts, indexFileName(pathParts[pathParts.length - 1] ?? courseFolder, naming.verbosity)]);
 
     const childSubsectionsByParent = new Map<string, CourseSectionNode[]>();
     for (const sec of scan.sections) {
@@ -440,7 +459,7 @@ export function buildObsidianIndexes(
 export async function writeObsidianIndexes(
   outDir: string,
   indexes: GeneratedIndexFile[],
-  useLongPaths = false,
+  useLongPaths = process.platform === 'win32',
 ): Promise<void> {
   for (const idx of indexes) {
     const absPath = toFsPath(outDir, idx.relPath, useLongPaths);

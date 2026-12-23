@@ -40,6 +40,7 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 ```
 
 ## Options Reference
+- `--profile <id>` / `profiles list|add|remove|migrate` — Manage multiple Moodle sites with strictly separate vaults & credentials while sharing Naming/Cleanup toolset defaults (auto-migrates legacy flat `courses/` into `courses/<site-slug>/` with 0 requests).
 - `--course <id,id>` — Sync or dry-run only specific course IDs.
 - `--yes` / `--accept-live-notice` — Acknowledge the live-site confirmation gate (non-interactive runs only, after explicit user confirmation).
 - `--zip` / `--zip-name <tpl>` / `--zip-out <file>` / `--exclude-personal` — Package into a clean `.zip` with date-aware naming and optional personal-progress opt-out (keeps deadlines; works offline via `zip` command).
@@ -51,6 +52,7 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 - `--link-format url|html` — Export Moodle URL resources as Windows `.url` shortcuts (default) or `.html` redirects.
 - `--html-snapshots` — Also save standalone `.html` snapshots alongside `.md` pages, books, and forums.
 - `--name-source site|original` — Use Moodle display title (default) or server `Content-Disposition` filename as-is.
+- `--verbosity full|balanced|compact|minimal` — Naming compactness from most verbose (`full`, default) to shortest Windows paths (`minimal`; `compact`/`minimal` shorten `Week XX` → `WXX - `, use course shortname, and abbreviate academic words while protecting code/data files).
 - `--index-folders` / `--no-index-folders` — Prefix sections, subsections, and activity folders with Moodle display order (default: on).
 - `--index-files` — Prefix individual files inside folders with Moodle display order.
 - `--pad <2|3>` — Zero-padding width for order indices (default: `2`).
@@ -74,7 +76,7 @@ pnpm run dev -- sync --url https://moodle.example.edu --login --course 12,34 --o
 ## Build & Verify
 ```powershell
 pnpm run typecheck
-pnpm test   # 43/43 offline tests
+pnpm test   # 51/51 offline tests
 pnpm run build
 ```
 

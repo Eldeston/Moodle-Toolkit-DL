@@ -1,8 +1,16 @@
 import * as cheerio from 'cheerio';
 import fs from 'node:fs/promises';
+import path from 'node:path';
 import { detectAccessWarning, isLoginPageHtml, type MoodleClient } from './client.js';
 import { describeError, redactUrl } from './logger.js';
-import { computeFormatSignature, loadCourseAudit, type CourseAuditEntry, type CourseAuditFile } from './manifest.js';
+import {
+  computeFormatSignature,
+  getRawHtmlDir,
+  loadCourseAudit,
+  saveRawMoodleHtml,
+  type CourseAuditEntry,
+  type CourseAuditFile,
+} from './manifest.js';
 import {
   applyMarkdownCleanup,
   buildLinkExport,
@@ -20,6 +28,7 @@ import {
   formatLayeredFileName,
   resolveCleanupSettings,
   resolveContentFilters,
+  resolveCourseFolderName,
   resolveNamingSettings,
 } from './naming.js';
 import { cleanLabel, joinRelativePath, safeDecodeSegment, sanitizeSegment, toFsPath } from './paths.js';
@@ -86,10 +95,12 @@ export interface ScanCourseOptions {
   filters?: Partial<ContentFilters>;
   cleanup?: Partial<CleanupSettings>;
   signal?: AbortSignal;
-  /** Output directory containing existing course `_audit.json` (used with `skipKnownModules`). */
+  /** Output directory containing existing course audits & `.audits/` (used with `skipKnownModules` and `saveRawHtml`). */
   outDir?: string;
   /** Skip re-expanding static modules (folder, page, url, book, lesson, workshop) already archived on disk. */
   skipKnownModules?: boolean;
+  /** Save exact sesskey-redacted Moodle HTML pages & AJAX state into `<outDir>/.audits/raw-html/` (0 extra requests; default: true when outDir is set). */
+  saveRawHtml?: boolean;
 }
 
 const STATIC_SKIPPABLE_MODULES = new Set<ModuleKind>(['folder', 'page', 'url', 'book', 'lesson', 'workshop']);
@@ -721,6 +732,11 @@ export async function scanCourse(
   const cleanup = resolveCleanupSettings(options.cleanup);
   const warnings: string[] = [];
 
+  const saveRaw = (filename: string, rawContent: string): Promise<string | null> =>
+    options.outDir && options.saveRawHtml !== false
+      ? saveRawMoodleHtml(options.outDir, course.id, filename, rawContent)
+      : Promise.resolve(null);
+
   const courseViewUrl = `${client.baseUrl}/course/view.php?id=${course.id}`;
   const pageRes = await client.getText(courseViewUrl, signal);
   const accessWarn = detectAccessWarning(pageRes.status, new Headers(), pageRes.text.slice(0, 1500), courseViewUrl);
@@ -731,6 +747,7 @@ export async function scanCourse(
     throw new Error(`Cannot access course ${course.id} (HTTP ${pageRes.status} or login required).`);
   }
 
+  await saveRaw('course.html', pageRes.text);
   const domData = parseCourseDom(pageRes.text, client.baseUrl, naming, cleanup);
   client.logger.snapshot(`course-${course.id}.html`, pageRes.text);
   const $courseDom = cheerio.load(pageRes.text);
@@ -773,7 +790,9 @@ export async function scanCourse(
       signal,
     );
     const parsedState = typeof rawState === 'string' ? (JSON.parse(rawState) as RawCourseFormatState) : rawState;
-    client.logger.snapshot(`course-${course.id}-state.json`, JSON.stringify(parsedState, null, 2));
+    const stateJsonStr = JSON.stringify(parsedState, null, 2);
+    client.logger.snapshot(`course-${course.id}-state.json`, stateJsonStr);
+    await saveRaw('state.json', stateJsonStr);
     const ajaxResult = parseAjaxCourseState(parsedState, client.baseUrl, naming, cleanup);
     const ajaxRawSections = parsedState.section ?? [];
     const ajaxSectionsWithSummary = ajaxRawSections.filter((s) => Boolean(s.summary && s.summary.trim())).length;
@@ -1009,9 +1028,22 @@ export async function scanCourse(
   // Load existing course audit when skipKnownModules is enabled so static modules already on disk
   // can be rehydrated without issuing redundant HTTP GET requests.
   let existingAudit: CourseAuditFile | null = null;
-  const courseFolder = sanitizeSegment(resolvedCourse.fullname, { fallback: `course-${course.id}` });
+  const courseFolder = resolveCourseFolderName(
+    resolvedCourse.fullname,
+    resolvedCourse.shortname,
+    naming,
+    cleanup,
+    `course-${course.id}`,
+    course.id,
+  );
   if (options.skipKnownModules && options.outDir) {
     existingAudit = await loadCourseAudit(options.outDir, courseFolder);
+    if (!existingAudit) {
+      const legacyCourseFolder = sanitizeSegment(resolvedCourse.fullname, { fallback: `course-${course.id}` });
+      if (legacyCourseFolder !== courseFolder) {
+        existingAudit = await loadCourseAudit(options.outDir, legacyCourseFolder);
+      }
+    }
   }
   const currentFormatSig = computeFormatSignature(naming, linkFormat, cleanup);
   const existingFormatSig = existingAudit
@@ -1036,11 +1068,12 @@ export async function scanCourse(
     if (matched.length === 0) return null;
     // Verify every archived file still exists on disk (or its canonical copy when deduplicated);
     // if any is missing, re-fetch the module cleanly.
+    const auditCourseFolder = existingAudit.courseFolder || courseFolder;
     for (const entry of matched) {
       const checkRel =
         cleanup.dedupeFiles && entry.duplicateOf
           ? entry.duplicateOf
-          : joinRelativePath([courseFolder, entry.localPath]);
+          : joinRelativePath([auditCourseFolder, entry.localPath]);
       try {
         await fs.access(toFsPath(options.outDir, checkRel, useLongPaths));
       } catch {
@@ -1249,21 +1282,21 @@ export async function scanCourse(
       try {
         let result: ArchiveItem[] = [];
         if (mod.module === 'folder') {
-          result = await expandFolder(client, resolvedCourse, mod, naming, cleanup, signal);
+          result = await expandFolder(client, resolvedCourse, mod, naming, cleanup, signal, saveRaw);
         } else if (mod.module === 'assign') {
-          result = await expandAssignment(client, resolvedCourse, mod, naming, cleanup, signal);
+          result = await expandAssignment(client, resolvedCourse, mod, naming, cleanup, signal, saveRaw);
         } else if (mod.module === 'page') {
-          result = await expandPage(client, resolvedCourse, mod, includeHtmlSnapshots, naming, cleanup, signal);
+          result = await expandPage(client, resolvedCourse, mod, includeHtmlSnapshots, naming, cleanup, signal, saveRaw);
         } else if (mod.module === 'url') {
-          const linkItem = await expandLink(client, resolvedCourse, mod, linkFormat, naming, cleanup, signal);
+          const linkItem = await expandLink(client, resolvedCourse, mod, linkFormat, naming, cleanup, signal, saveRaw);
           if (linkItem.url) knownExternalUrls.add(linkItem.url);
           result = [linkItem];
         } else if (mod.module === 'quiz') {
-          result = await expandQuiz(client, resolvedCourse, mod, naming, cleanup, signal);
+          result = await expandQuiz(client, resolvedCourse, mod, naming, cleanup, signal, saveRaw);
         } else if (mod.module === 'book') {
-          result = await expandBook(client, resolvedCourse, mod, includeHtmlSnapshots, naming, cleanup, signal);
+          result = await expandBook(client, resolvedCourse, mod, includeHtmlSnapshots, naming, cleanup, signal, saveRaw);
         } else if (mod.module === 'forum') {
-          result = await expandForum(client, resolvedCourse, mod, includeHtmlSnapshots, naming, cleanup, signal);
+          result = await expandForum(client, resolvedCourse, mod, includeHtmlSnapshots, naming, cleanup, signal, saveRaw);
           if (result.length === 0) {
             notedForms.push({
               sectionPath: mod.sectionPath,
@@ -1273,9 +1306,9 @@ export async function scanCourse(
             });
           }
         } else if (mod.module === 'lesson') {
-          result = await expandLesson(client, resolvedCourse, mod, naming, cleanup, signal);
+          result = await expandLesson(client, resolvedCourse, mod, naming, cleanup, signal, saveRaw);
         } else if (mod.module === 'workshop') {
-          result = await expandWorkshop(client, resolvedCourse, mod, naming, cleanup, signal);
+          result = await expandWorkshop(client, resolvedCourse, mod, naming, cleanup, signal, saveRaw);
         }
         expandedByIndex[idx] = result;
       } catch (err) {
@@ -1529,6 +1562,11 @@ export function parseFolderHtml(
     fileIdx += 1;
     const rawParts = match[1].split('/').map((part) => safeDecodeSegment(part));
     const subDirs = rawParts.slice(0, -1).map((d) => sanitizeSegment(d, { fallback: 'sub' }));
+    // Collapse redundant leading subfolder when the instructor uploaded a folder with the exact same name as the mod_folder activity.
+    const cleanModTitle = sanitizeSegment(mod.name, { fallback: '' }).toLowerCase();
+    if (subDirs.length > 0 && cleanModTitle && subDirs[0]!.toLowerCase() === cleanModTitle) {
+      subDirs.shift();
+    }
     const origName = rawParts[rawParts.length - 1] ?? 'file';
     const labelText = cleanLabel($(el).text()) || origName;
     const rowDate = normalizeMoodleDate(
@@ -1599,6 +1637,8 @@ export function parseFolderHtml(
   return Array.from(found.values());
 }
 
+type RawHtmlSaver = (filename: string, rawContent: string) => Promise<string | null>;
+
 async function expandFolder(
   client: MoodleClient,
   course: CourseSummary,
@@ -1606,8 +1646,10 @@ async function expandFolder(
   naming: NamingSettings,
   cleanup: CleanupSettings,
   signal?: AbortSignal,
+  saveRaw?: RawHtmlSaver,
 ): Promise<ArchiveItem[]> {
   const { text, lastModified } = await client.getText(mod.url!, signal);
+  await saveRaw?.(`folder-${mod.id}.html`, text);
   return parseFolderHtml(text, client.baseUrl, client.origin, course, mod, naming, cleanup, lastModified);
 }
 
@@ -1814,8 +1856,10 @@ async function expandAssignment(
   naming: NamingSettings,
   cleanup: CleanupSettings,
   signal?: AbortSignal,
+  saveRaw?: RawHtmlSaver,
 ): Promise<ArchiveItem[]> {
   const { text, lastModified } = await client.getText(mod.url!, signal);
+  await saveRaw?.(`assign-${mod.id}.html`, text);
   const parsed = parseAssignmentHtml(text, mod.name, client.baseUrl, client.origin);
   const assignName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const results: ArchiveItem[] = [];
@@ -1926,12 +1970,17 @@ async function expandPage(
   naming: NamingSettings,
   cleanup: CleanupSettings,
   signal?: AbortSignal,
+  saveRaw?: RawHtmlSaver,
 ): Promise<ArchiveItem[]> {
   const { text, lastModified } = await client.getText(mod.url!, signal);
+  await saveRaw?.(`page-${mod.id}.html`, text);
   const $ = cheerio.load(text);
   const pageDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const main = $('#region-main [role="main"]').first().length > 0 ? $('#region-main [role="main"]').first() : $('#region-main');
-  const innerHtml = main.html() || '';
+  const mainClone = main.clone();
+  // Remove Moodle's bottom "Last modified: ..." footer so it isn't duplicated beneath the top header date.
+  mainClone.find('.modified').remove();
+  const innerHtml = mainClone.html() || '';
   if (!innerHtml.trim()) return [];
 
   const mdName = formatLayeredFileName(
@@ -2016,12 +2065,14 @@ async function expandLink(
   naming: NamingSettings,
   cleanup: CleanupSettings,
   signal?: AbortSignal,
+  saveRaw?: RawHtmlSaver,
 ): Promise<ArchiveItem> {
   let targetUrl = mod.url!;
   let linkDate: string | undefined = mod.moodleDate;
   try {
     const forceViewUrl = mod.url!.includes('?') ? `${mod.url!}&forceview=1` : `${mod.url!}?forceview=1`;
     const { text, lastModified } = await client.getText(forceViewUrl, signal);
+    await saveRaw?.(`url-${mod.id}.html`, text);
     const $ = cheerio.load(text);
     linkDate = extractMoodlePageDate($, lastModified) ?? linkDate;
     const candidate =
@@ -2083,8 +2134,10 @@ async function expandQuiz(
   naming: NamingSettings,
   cleanup: CleanupSettings,
   signal?: AbortSignal,
+  saveRaw?: RawHtmlSaver,
 ): Promise<ArchiveItem[]> {
   const { text, lastModified } = await client.getText(mod.url!, signal);
+  await saveRaw?.(`quiz-${mod.id}.html`, text);
   const $ = cheerio.load(text);
   const quizDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const main = $('#region-main [role="main"]').first().length > 0 ? $('#region-main [role="main"]').first() : $('#region-main');
@@ -2194,8 +2247,10 @@ async function expandBook(
   naming: NamingSettings,
   cleanup: CleanupSettings,
   signal?: AbortSignal,
+  saveRaw?: RawHtmlSaver,
 ): Promise<ArchiveItem[]> {
   const { text, lastModified } = await client.getText(mod.url!, signal);
+  await saveRaw?.(`book-${mod.id}.html`, text);
   const $ = cheerio.load(text);
   const bookDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const bookName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
@@ -2218,6 +2273,11 @@ async function expandBook(
   for (let i = 0; i < chapterLinks.length; i += 1) {
     const chapter = chapterLinks[i]!;
     const chRes = i === 0 && chapter.url === mod.url ? { text, lastModified } : await client.getText(chapter.url, signal);
+    if (!(i === 0 && chapter.url === mod.url)) {
+      const chIdMatch = chapter.url.match(/[?&]chapterid=(\d+)/i);
+      const chTag = chIdMatch?.[1] ?? String(i + 1);
+      await saveRaw?.(`book-${mod.id}-ch-${chTag}.html`, chRes.text);
+    }
     const c$ = cheerio.load(chRes.text);
     const chDate = extractMoodlePageDate(c$, chRes.lastModified) ?? bookDate;
     const contentHtml = c$('.book_content, #region-main [role="main"]').first().html() || '';
@@ -2299,8 +2359,10 @@ async function expandForum(
   naming: NamingSettings,
   cleanup: CleanupSettings,
   signal?: AbortSignal,
+  saveRaw?: RawHtmlSaver,
 ): Promise<ArchiveItem[]> {
   const { text, lastModified } = await client.getText(mod.url!, signal);
+  await saveRaw?.(`forum-${mod.id}.html`, text);
   const $ = cheerio.load(text);
   const forumDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const forumName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
@@ -2362,13 +2424,21 @@ async function expandForum(
     const disc = discussions[i]!;
     try {
       const discRes = await client.getText(disc.url, signal);
+      await saveRaw?.(`forum-${mod.id}-d-${disc.id}.html`, discRes.text);
       const d$ = cheerio.load(discRes.text);
       const posts: string[] = [];
       const postDates: string[] = [];
       const normTitle = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
       const discTitleNorm = normTitle(disc.title);
 
-      d$('article.forum-post-container, .forumpost').each((postIdx, postEl) => {
+      // Moodle 4.x nests `.forumpost` inside `article.forum-post-container`; select only top-level post nodes
+      // so the same post is never emitted twice.
+      const postEls =
+        d$('article.forum-post-container').length > 0
+          ? d$('article.forum-post-container')
+          : d$('.forumpost').filter((_, el) => d$(el).parents('article.forum-post-container, .forumpost').length === 0);
+
+      postEls.each((postIdx, postEl) => {
         const post = d$(postEl);
         const subject = cleanLabel(post.find('[data-region-content="forum-post-core-subject"], .subject').first().text());
         const author = cleanLabel(post.find('a[href*="/user/view.php"], .author').first().text());
@@ -2378,9 +2448,12 @@ async function expandForum(
         const postDate = normalizeMoodleDate(postTimeRaw);
         if (postDate) postDates.push(postDate);
         const bodyEl = post.find('.post-content-container, .posting, [data-region-content="forum-post-core-body"]').first().clone();
-        // Strip Moodle 4.x header/action chrome that can nest inside the post container.
-        bodyEl.find('.header, .author-info, .post-actions, .commands').remove();
-        let bodyMd = htmlToMarkdown(bodyEl.html() || '', client.baseUrl).trim();
+        // Strip Moodle 4.x header/action/reply-count chrome that can nest inside the post container.
+        bodyEl.find('.header, .author-info, .post-actions, .commands, .replies, .forum-post-replies, .post-replies, [data-region="post-action"]').remove();
+        let bodyMd = htmlToMarkdown(bodyEl.html() || '', client.baseUrl)
+          .replace(/^\s*Number of replies:\s*\d+\s*$/gim, '')
+          .replace(/\n{3,}/g, '\n\n')
+          .trim();
         if (!bodyMd) return;
 
         // Remove duplicate leading heading if the post body repeats the discussion/post subject.
@@ -2490,6 +2563,7 @@ async function expandLesson(
   naming: NamingSettings,
   cleanup: CleanupSettings,
   signal?: AbortSignal,
+  saveRaw?: RawHtmlSaver,
 ): Promise<ArchiveItem[]> {
   const lessonName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
   const visited = new Set<string>();
@@ -2501,6 +2575,7 @@ async function expandLesson(
     if (visited.has(nextUrl)) break;
     visited.add(nextUrl);
     const { text, lastModified } = await client.getText(nextUrl, signal);
+    await saveRaw?.(`lesson-${mod.id}-p-${step + 1}.html`, text);
     const $ = cheerio.load(text);
     lessonDate = extractMoodlePageDate($, lastModified) ?? lessonDate;
     const box = $('.contents, #region-main .box.py-3, #region-main [role="main"]').first();
@@ -2548,8 +2623,10 @@ async function expandWorkshop(
   naming: NamingSettings,
   cleanup: CleanupSettings,
   signal?: AbortSignal,
+  saveRaw?: RawHtmlSaver,
 ): Promise<ArchiveItem[]> {
   const { text, lastModified } = await client.getText(mod.url!, signal);
+  await saveRaw?.(`workshop-${mod.id}.html`, text);
   const $ = cheerio.load(text);
   const workshopDate = extractMoodlePageDate($, lastModified) ?? mod.moodleDate;
   const workshopName = formatFolderSegment(mod.name, mod.orderIndex, naming, cleanup);
@@ -2635,4 +2712,118 @@ async function expandWorkshop(
   });
 
   return out;
+}
+
+/**
+ * 100% offline replay of `scanCourse()` using exact cached Moodle HTML/JSON snapshots
+ * stored in `<outDir>/.audits/raw-html/course-<id>/` (0 network requests).
+ *
+ * Returns `null` if no `course.html` snapshot exists for this course.
+ */
+export async function scanCourseFromRawHtml(
+  outDir: string,
+  course: CourseSummary,
+  baseUrl: string,
+  options: Omit<ScanCourseOptions, 'saveRawHtml' | 'skipKnownModules'> = {},
+): Promise<CourseScanResult | null> {
+  const rawDir = getRawHtmlDir(outDir, course.id);
+  let cachedNames: string[];
+  try {
+    cachedNames = await fs.readdir(rawDir);
+  } catch {
+    return null;
+  }
+  const fileSet = new Set(cachedNames);
+  if (!fileSet.has('course.html')) return null;
+
+  const cleanBase = baseUrl.replace(/\/+$/, '') || 'https://moodle.local';
+  let origin = 'https://moodle.local';
+  try {
+    origin = new URL(cleanBase).origin;
+  } catch {
+    // Keep fallback origin.
+  }
+
+  const readCached = async (filename: string): Promise<string | null> => {
+    if (!fileSet.has(filename)) return null;
+    try {
+      return await fs.readFile(path.join(rawDir, filename), 'utf8');
+    } catch {
+      return null;
+    }
+  };
+
+  const lessonStepCounts = new Map<string, number>();
+  const noop = () => undefined;
+  const offlineClient = {
+    baseUrl: cleanBase,
+    origin,
+    logger: {
+      info: noop,
+      warn: noop,
+      debug: noop,
+      error: noop,
+      snapshot: noop,
+      close: noop,
+    },
+    async callAjax<T = unknown>(methodname: string): Promise<T> {
+      if (methodname === 'core_courseformat_get_state') {
+        const raw = await readCached('state.json');
+        if (raw) return JSON.parse(raw) as T;
+      }
+      throw new Error('offline-raw-html-ajax-miss');
+    },
+    async getText(url: string): Promise<{ status: number; finalUrl: string; text: string; lastModified?: string }> {
+      let parsed: URL;
+      try {
+        parsed = new URL(url, cleanBase);
+      } catch {
+        return { status: 404, finalUrl: url, text: '' };
+      }
+      const pathname = parsed.pathname.toLowerCase();
+      const id = parsed.searchParams.get('id') ?? '';
+
+      let filename: string | null = null;
+      if (pathname.endsWith('/course/view.php')) {
+        filename = 'course.html';
+      } else if (pathname.endsWith('/mod/forum/discuss.php')) {
+        const discId = parsed.searchParams.get('d') ?? '';
+        if (discId) {
+          filename = cachedNames.find((n) => n.endsWith(`-d-${discId}.html`) && n.startsWith('forum-')) ?? null;
+        }
+      } else if (pathname.endsWith('/mod/book/view.php') && id) {
+        const chId = parsed.searchParams.get('chapterid');
+        if (chId && fileSet.has(`book-${id}-ch-${chId}.html`)) {
+          filename = `book-${id}-ch-${chId}.html`;
+        } else {
+          filename = `book-${id}.html`;
+        }
+      } else if (pathname.endsWith('/mod/lesson/view.php') && id) {
+        const nextStep = (lessonStepCounts.get(id) ?? 0) + 1;
+        lessonStepCounts.set(id, nextStep);
+        filename = `lesson-${id}-p-${nextStep}.html`;
+      } else {
+        const modMatch = pathname.match(/\/mod\/(folder|assign|page|url|quiz|forum|workshop)\/view\.php$/);
+        if (modMatch?.[1] && id) {
+          filename = `${modMatch[1]}-${id}.html`;
+        }
+      }
+
+      if (filename) {
+        const text = await readCached(filename);
+        if (text !== null) {
+          return { status: 200, finalUrl: url, text };
+        }
+      }
+      return { status: 404, finalUrl: url, text: '' };
+    },
+  } as unknown as MoodleClient;
+
+  return scanCourse(offlineClient, course, {
+    ...options,
+    outDir,
+    expandActivities: true,
+    saveRawHtml: false,
+    skipKnownModules: false,
+  });
 }

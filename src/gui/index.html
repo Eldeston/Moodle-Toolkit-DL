@@ -482,6 +482,45 @@
         <!-- Step 1: Connect & Probe -->
         <section class="card">
           <h2><span><span class="step-num">1</span>Moodle Site</span></h2>
+          <div id="flat-migrate-banner" class="notice-banner hidden" style="margin-bottom:8px;padding:8px 10px;">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+              <span id="flat-migrate-text" style="font-size:0.76rem;">Flat courses detected directly in <code>courses/</code>. Organize into a site folder for multi-Moodle isolation (0 requests).</span>
+              <button id="migrate-flat-btn" class="ghost" style="padding:4px 9px;font-size:0.74rem;">Organize into Site Folder</button>
+            </div>
+          </div>
+          <label for="profile-select">Site Profile <span class="tip" tabindex="0" data-tip="Keep multiple Moodle sites strictly separate (separate Obsidian vaults, credentials, manifests &amp; request history) while sharing your Naming &amp; Cleanup toolset by default.">?</span></label>
+          <div class="row" style="margin-bottom:6px;">
+            <select id="profile-select" class="grow" title="Switch between configured Moodle site profiles"></select>
+            <button id="add-profile-toggle-btn" class="ghost" style="padding:6px 10px;" title="Add a new Moodle site profile (auto-migrates flat courses/ if present)">+ Site</button>
+            <button id="delete-profile-btn" class="ghost hidden" style="padding:6px 10px;" title="Remove the selected site profile from the registry (local files are never deleted)">Remove</button>
+          </div>
+          <div id="add-profile-panel" class="hidden" style="padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:#050505;margin-bottom:8px;">
+            <div class="row">
+              <div class="grow">
+                <label for="new-profile-label" style="margin-top:0;">Site Label</label>
+                <input id="new-profile-label" type="text" placeholder="e.g. Uni B Moodle" />
+              </div>
+              <div class="grow">
+                <label for="new-profile-url" style="margin-top:0;">Moodle URL</label>
+                <input id="new-profile-url" type="url" placeholder="https://moodle-b.example.edu" />
+              </div>
+            </div>
+            <div class="row" style="margin-top:6px;">
+              <div class="grow">
+                <label for="new-profile-outdir" style="margin-top:0;">Vault Folder (optional)</label>
+                <input id="new-profile-outdir" type="text" placeholder="Auto: courses/<site-slug>" />
+              </div>
+              <div class="grow">
+                <label for="new-profile-env" style="margin-top:0;">Private .env / Cookies (optional)</label>
+                <input id="new-profile-env" type="text" placeholder="e.g. .env.uni-b or Cookies-uni-b.txt" />
+              </div>
+            </div>
+            <label class="check-label" style="margin-top:6px;" title="Share the same Naming, Cleanup, Dedupe &amp; ZIP settings across all Moodle sites"><input id="new-profile-shared" type="checkbox" checked /> Use shared toolset settings (recommended)</label>
+            <div class="row" style="margin-top:6px;justify-content:flex-end;">
+              <button id="cancel-profile-btn" class="ghost" style="padding:5px 10px;">Cancel</button>
+              <button id="save-profile-btn" class="primary" style="padding:5px 12px;">Save &amp; Switch</button>
+            </div>
+          </div>
           <label for="moodle-url">Site URL <span class="tip" tabindex="0" data-tip="Base address of your Moodle site (e.g. https://moodle.example.edu). Probe checks version &amp; Mobile API once and caches the result locally.">?</span></label>
           <div class="row">
             <input id="moodle-url" class="grow" type="url" placeholder="https://moodle.example.edu" title="Your Moodle site's base https:// URL" />
@@ -540,68 +579,58 @@
         <div id="course-list" class="course-list hidden"></div>
       </section>
 
-      <!-- Step 4: Layered Download & Naming Settings -->
+      <!-- Step 4: Download & Naming Settings -->
       <section id="step-settings" class="card">
         <h2>
-          <span><span class="step-num">4</span>Download &amp; Layered Naming Settings</span>
+          <span><span class="step-num">4</span>Download &amp; Naming Settings</span>
           <button id="reset-naming-btn" class="ghost" title="Reset all naming rules and content filters back to their defaults">Reset Defaults</button>
         </h2>
 
         <div class="grid-2">
           <div>
-            <label for="name-source">File Name Source <span class="tip" tabindex="0" data-tip="Site title uses the human-readable name shown on Moodle. Original uses the raw server filename (Content-Disposition) as uploaded.">?</span></label>
-            <select id="name-source">
-              <option value="site">As named on Moodle site (title)</option>
-              <option value="original">As-is (original server filename)</option>
+            <label for="naming-verbosity">Path Verbosity <span class="tip" tabindex="0" data-tip="Optional global shortening pass (Full = untouched; Balanced = strip redundant parent prefixes + word-boundary caps; Compact/Minimal = academic abbreviations + tighter Windows-friendly caps). Always protects proper nouns (NVidia, PyTorch, CUDA) and code/data files (.ipynb, .py, .csv, .json, .zip).">?</span></label>
+            <select id="naming-verbosity">
+              <option value="full">Full (Most verbose)</option>
+              <option value="balanced">Balanced (Tidy, strip parent prefix)</option>
+              <option value="compact">Compact (Short course &amp; academic abbrev)</option>
+              <option value="minimal">Minimal (Shortest Windows paths)</option>
             </select>
 
-            <div style="margin-top:8px;display:grid;gap:2px;">
-              <label class="check-label" title="Adds zero-padded Moodle order prefixes like 01 Week 1/ and 01 Lectures/"><input id="index-folders" type="checkbox" checked /> Index folders (sections, subsections, activities)</label>
-              <label class="check-label" title="Adds zero-padded order prefixes to individual files inside folders (e.g. 01 Slides.pdf)"><input id="index-files" type="checkbox" /> Index files inside folders (Moodle order)</label>
-              <label class="check-label" title="Prepends the selected course label to every exported filename"><input id="prefix-course" type="checkbox" /> Prefix filenames with course name</label>
-              <label class="check-label" title="Strips accidental Copy of, (1), (2), [1], - copy, _copy, and duplicate final tags while keeping Lecture 1 / 2026 intact"><input id="clean-human-noise" type="checkbox" /> Clean copy-paste noise (<code>(1)</code>, <code>(2)</code>, <code>Copy of</code>, <code>_copy</code>)</label>
+            <label for="folder-template" style="margin-top:10px;">Folder Schema <span class="tip" tabindex="0" data-tip="Controls &lt;Course&gt;/&lt;Section&gt; folder names. Supports {course}, {course_short} (uses your per-course Short Alias if set), {index}, {index:3}, {section}, {week}, plus optional :short or :40 modifiers.">?</span></label>
+            <input id="folder-template" type="text" placeholder="{course}/{index} {section} (default)" />
+            <div class="row" style="margin-top:6px;flex-wrap:wrap;gap:5px;">
+              <span style="font-size:0.72rem;color:var(--muted);align-self:center;">Folder presets:</span>
+              <button type="button" class="ghost folder-preset" data-tpl="" style="padding:3px 8px;font-size:0.72rem;">Default</button>
+              <button type="button" class="ghost folder-preset" data-tpl="{course_short}/{index} {section}" style="padding:3px 8px;font-size:0.72rem;">{course_short}/{index} {section}</button>
+              <button type="button" class="ghost folder-preset" data-tpl="{course_short}/{index} {section:short}" style="padding:3px 8px;font-size:0.72rem;">{course_short}/{index} {section:short}</button>
+              <button type="button" class="ghost folder-preset" data-tpl="{course_short}/W{week} - {section:40}" style="padding:3px 8px;font-size:0.72rem;">{course_short}/W{week} - {section:40}</button>
             </div>
 
-            <div class="row" style="margin-top:6px;">
-              <div class="grow">
-                <label for="index-pad">Index Padding <span class="tip" tabindex="0" data-tip="Zero-padding width for section, subsection, and file order prefixes so folders sort properly (2 digits: 01, 02; 3 digits: 001, 002).">?</span></label>
-                <select id="index-pad" title="Number of digits used when padding folder/file order prefixes">
-                  <option value="2">2 digits (01, 02)</option>
-                  <option value="3">3 digits (001, 002)</option>
-                </select>
-              </div>
-              <div class="grow">
-                <label for="separator">Separator <span class="tip" tabindex="0" data-tip="Text inserted between layered filename parts (e.g. course prefix and file title).">?</span></label>
-                <select id="separator" title="Separator between course prefix and filename">
-                  <option value=" - ">Space dash (" - ")</option>
-                  <option value="_">Underscore ("_")</option>
-                  <option value=" ">Space (" ")</option>
-                </select>
-              </div>
+            <label for="custom-template" style="margin-top:10px;">Filename Schema <span class="tip" tabindex="0" data-tip="Controls exported filenames (blank = plain {file}). Use {file} (Moodle title) or {orig} (original server filename), {course} / {course_short}, {index} / {index:3}, {week}, {date}, plus optional :short or :40 modifiers. Type any separator you like ( - , _ , space). Empty tokens collapse automatically.">?</span></label>
+            <input id="custom-template" type="text" placeholder="{file} (default — or click + Add below)" />
+            <div class="row" style="margin-top:6px;flex-wrap:wrap;gap:5px;">
+              <span style="font-size:0.72rem;color:var(--muted);align-self:center;">Add to file:</span>
+              <button type="button" class="ghost tpl-add" data-add="course_short" style="padding:3px 8px;font-size:0.72rem;" title="Prepend {course_short} (uses your per-course Short Alias if set)">+ Short Course</button>
+              <button type="button" class="ghost tpl-add" data-add="course" style="padding:3px 8px;font-size:0.72rem;" title="Prepend full {course} name">+ Course</button>
+              <button type="button" class="ghost tpl-add" data-add="index" style="padding:3px 8px;font-size:0.72rem;" title="Add {index} order prefix before {file} (use {index:3} for 3 digits)">+ Index</button>
+              <button type="button" class="ghost tpl-add" data-add="week" style="padding:3px 8px;font-size:0.72rem;" title="Add W{week} (collapses cleanly in non-week sections)">+ Week</button>
+              <button type="button" class="ghost tpl-add" data-add="date" style="padding:3px 8px;font-size:0.72rem;" title="Add Moodle {date} (YYYY-MM-DD)">+ Date</button>
+              <button type="button" class="ghost tpl-preset" data-tpl="{orig}" style="padding:3px 8px;font-size:0.72rem;" title="Use original server filename ({orig})">Use {orig}</button>
+              <button type="button" class="ghost tpl-preset" data-tpl="" style="padding:3px 8px;font-size:0.72rem;" title="Reset filename schema back to plain {file}">Clear</button>
             </div>
-
-            <div class="row">
-              <div class="grow">
-                <label for="course-label-mode">Course Label <span class="tip" tabindex="0" data-tip="Chooses which label is used for the course prefix and {course} template token.">?</span></label>
-                <select id="course-label-mode" title="Source for course prefix or {course} template token">
-                  <option value="fullname">Full course name</option>
-                  <option value="shortname">Short name (e.g. AI101)</option>
-                  <option value="custom">Custom label…</option>
-                </select>
-              </div>
-              <div class="grow hidden" id="custom-course-wrap">
-                <label for="custom-course-label">Custom Label <span class="tip" tabindex="0" data-tip="Fixed prefix used when Course Label is set to Custom. Clear or update it when switching courses.">?</span></label>
-                <input id="custom-course-label" type="text" placeholder="e.g. CS-2026" title="Custom label for course prefix or {course} token" />
-              </div>
+            <div id="custom-template-warn" class="msg warn hidden" style="margin-top:4px;font-size:0.74rem;"></div>
+            <div class="row" style="margin-top:6px;flex-wrap:wrap;gap:5px;">
+              <span style="font-size:0.72rem;color:var(--muted);align-self:center;">File presets:</span>
+              <button type="button" class="ghost tpl-preset" data-tpl="{course_short} - {file}" style="padding:3px 8px;font-size:0.72rem;">{course_short} - {file}</button>
+              <button type="button" class="ghost tpl-preset" data-tpl="{index} {file}" style="padding:3px 8px;font-size:0.72rem;">{index} {file}</button>
+              <button type="button" class="ghost tpl-preset" data-tpl="{date} - {file}" style="padding:3px 8px;font-size:0.72rem;">{date} - {file}</button>
+              <button type="button" class="ghost tpl-preset" data-tpl="{course_short} - W{week} - {file:short}" style="padding:3px 8px;font-size:0.72rem;">{course_short} - W{week} - {file:short}</button>
             </div>
-
-            <label for="custom-template">Optional Custom Template <span class="tip" tabindex="0" data-tip="When filled, overrides the automatic course/index/title layering. Always include {title} to avoid collisions.">?</span></label>
-            <input id="custom-template" type="text" placeholder="{course} - {section} - {index} {title}" />
-            <div class="hint">Tokens: <code>{course}</code>, <code>{section}</code>, <code>{subsection}</code>, <code>{index}</code>, <code>{title}</code></div>
+            <div class="hint">Tokens: <code>{course}</code>, <code>{course_short}</code>, <code>{section}</code>, <code>{subsection}</code>, <code>{week}</code>, <code>{index}</code> / <code>{index:3}</code>, <code>{file}</code>, <code>{orig}</code>, <code>{date}</code> · Modifiers: <code>:short</code>, <code>:40</code></div>
           </div>
 
           <div>
-            <label>Live Sample Preview (layers combine immediately)</label>
+            <label>Live Sample Preview (updates immediately)</label>
             <div id="naming-preview" class="preview-box"></div>
 
             <label style="margin-top:14px;">Content to Include</label>
@@ -614,6 +643,7 @@
             <label style="margin-top:0;">Content &amp; Duplicate Cleanup <span class="tip" tabindex="0" data-tip="Optional cleanups for common Moodle instructor quirks. Only read-only duplicate badges are enabled by default; all other options are opt-in and auto-saved.">?</span></label>
             <div style="display:grid;gap:2px;padding:8px 10px;border:1px solid var(--border);border-radius:9px;background:#050505;">
               <label class="check-label" title="100% safe, read-only: adds a note like '(same file as 05 Week 03)' in section indexes when byte-identical copies exist within the same course. Deletes nothing."><input id="cleanup-mark-duplicates" type="checkbox" checked /> Mark duplicate files in indexes (read-only)</label>
+              <label class="check-label" title="Strips accidental Copy of, (1), (2), [1], - copy, _copy, and duplicate final tags while keeping Lecture 1 / 2026 and code/data snake_case intact"><input id="clean-human-noise" type="checkbox" /> Clean copy-paste noise (<code>(1)</code>, <code>(2)</code>, <code>Copy of</code>, <code>_copy</code>)</label>
               <label class="check-label" title="Cleans non-breaking spaces (NBSP), trailing blank-line spaces, loose '-   ' bullets, and escaped '**1\. ' dots in exported Markdown while keeping code blocks and 2-space hard line breaks intact."><input id="cleanup-markdown-body" type="checkbox" /> Clean Markdown formatting (NBSP, blank spaces, lists)</label>
               <label class="check-label" title="Replaces underscores with spaces in generated # Headings (e.g. '# Week 02_Python_for_Creatives'). Skips code/data filenames and inline backticks."><input id="cleanup-heading-underscores" type="checkbox" /> Clean underscores in <code># Headings</code></label>
               <label class="check-label" title="Inserts missing spaces after explicit academic prefixes like 'Week 01What' -> 'Week 01 What'. Never splits camelCase identifiers like iPhone or useState."><input id="cleanup-glued-prefixes" type="checkbox" /> Space glued prefixes (<code>Week 01What</code> → <code>Week 01 What</code>)</label>
@@ -868,6 +898,17 @@
       const c = readCleanupForm();
       const n = readNamingForm();
       const items = [];
+      if (n.verbosity && n.verbosity !== 'full') {
+        const verbDesc = {
+          balanced: 'Path verbosity (Balanced): strips repeated parent course/week prefixes from filenames and caps folders/files at 64/80 chars (protects code/data files).',
+          compact: 'Path verbosity (Compact): uses course shortname, abbreviates academic words (Intro, Lec, Assign, Wkshp), strips parent prefixes, and caps segments at 44/56 chars (protects code/data files).',
+          minimal: 'Path verbosity (Minimal): applies Compact rules + drops filler words and caps segments at 28/40 chars for shortest Windows paths (full Moodle titles remain in Index.md; code/data files stay protected).',
+        };
+        if (verbDesc[n.verbosity]) items.push(verbDesc[n.verbosity]);
+      }
+      if (n.shortenWeekLabels) {
+        items.push('Shorten Week labels: renames "Week XX" / "Week X & Week Y" to "WXX" / "WXX & WYY" using your chosen separator (protects code/data files).');
+      }
       if (n.cleanHumanNoise) {
         items.push('Filenames & folders: strips "Copy of", "(1)", "_copy" tags and replaces colons/underscores on documents and folders (protects snake_case on .ipynb/.py/.csv/.json/.zip).');
       }
@@ -919,33 +960,48 @@
       updateCleanupRiskWarning();
     }
 
+    let courseAliasesMap = {};
+
     function readNamingForm() {
+      const tpl = ($('custom-template').value || '').trim();
+      const fTpl = ($('folder-template').value || '').trim();
       return {
-        fileNameSource: $('name-source').value,
-        indexFolders: $('index-folders').checked,
-        indexFiles: $('index-files').checked,
-        indexPadWidth: Number($('index-pad').value) === 3 ? 3 : 2,
-        prefixWithCourse: $('prefix-course').checked,
-        courseLabelMode: $('course-label-mode').value,
-        customCourseLabel: $('custom-course-label').value,
-        separator: $('separator').value,
-        customTemplate: $('custom-template').value,
+        fileNameSource: /\{orig(?::[^}]*)?\}/i.test(tpl) ? 'original' : 'site',
+        verbosity: $('naming-verbosity').value || 'full',
+        indexFolders: true,
+        indexFiles: false,
+        indexPadWidth: 2,
+        prefixWithCourse: false,
+        courseLabelMode: 'fullname',
+        customCourseLabel: '',
+        separator: ' - ',
+        customTemplate: tpl,
+        folderTemplate: fTpl,
+        courseAliases: { ...courseAliasesMap },
         cleanHumanNoise: $('clean-human-noise').checked,
+        shortenWeekLabels: false,
       };
     }
 
     function applyNamingForm(n) {
-      $('name-source').value = n.fileNameSource || 'site';
-      $('index-folders').checked = n.indexFolders !== false;
-      $('index-files').checked = Boolean(n.indexFiles);
-      $('index-pad').value = String(n.indexPadWidth === 3 ? 3 : 2);
-      $('prefix-course').checked = Boolean(n.prefixWithCourse);
-      $('course-label-mode').value = n.courseLabelMode || 'fullname';
-      $('custom-course-label').value = n.customCourseLabel || '';
-      $('separator').value = n.separator ?? ' - ';
-      $('custom-template').value = n.customTemplate || '';
+      $('naming-verbosity').value = n.verbosity || 'full';
+      courseAliasesMap = n.courseAliases && typeof n.courseAliases === 'object' ? { ...n.courseAliases } : {};
+      let fTpl = n.folderTemplate || '';
+      if (!fTpl && n.courseLabelMode === 'shortname') {
+        fTpl = '{course_short}/{index} {section}';
+      }
+      $('folder-template').value = fTpl;
+      let tpl = n.customTemplate || '';
+      if (!tpl && (n.prefixWithCourse || n.indexFiles || n.fileNameSource === 'original')) {
+        const sep = n.separator ?? ' - ';
+        const fileTok = n.fileNameSource === 'original' ? '{orig}' : '{file}';
+        const parts = [];
+        if (n.prefixWithCourse) parts.push(n.courseLabelMode === 'shortname' ? '{course_short}' : '{course}');
+        parts.push(n.indexFiles ? `{index} ${fileTok}` : fileTok);
+        tpl = parts.join(sep);
+      }
+      $('custom-template').value = tpl;
       $('clean-human-noise').checked = Boolean(n.cleanHumanNoise);
-      $('custom-course-wrap').classList.toggle('hidden', $('course-label-mode').value !== 'custom');
     }
 
     function renderFilterGrid(filters) {
@@ -990,10 +1046,37 @@
       }
     }
 
+    function updateTemplateWarning() {
+      const tpl = ($('custom-template').value || '').trim();
+      const el = $('custom-template-warn');
+      if (!tpl) {
+        el.textContent = '';
+        el.classList.add('hidden');
+        return;
+      }
+      const warns = [];
+      if (!/\{(?:file|title|orig)(?::(?:short|\d{1,3}))?\}/i.test(tpl)) {
+        warns.push('Missing {file} (or {orig} / {title}) — files in the same folder will collide as (2), (3).');
+      }
+      const known = /^\{(?:course(?:_short)?|section|subsection|week(?:[\s_]*no\.?)?|index|title|file|orig|date)(?::(?:short|\d{1,3}))?\}$/i;
+      const bad = [];
+      for (const m of tpl.matchAll(/\{[^}]*\}/g)) {
+        if (!known.test(m[0])) bad.push(m[0]);
+      }
+      if (bad.length > 0) warns.push('Unknown token(s): ' + bad.join(', '));
+      if (warns.length > 0) {
+        el.textContent = '⚠ ' + warns.join(' ');
+        el.classList.remove('hidden');
+      } else {
+        el.textContent = '';
+        el.classList.add('hidden');
+      }
+    }
+
     let previewTimer = null;
     function refreshNamingPreview() {
-      $('custom-course-wrap').classList.toggle('hidden', $('course-label-mode').value !== 'custom');
       updateCleanupRiskWarning();
+      updateTemplateWarning();
       clearTimeout(previewTimer);
       previewTimer = setTimeout(async () => {
         try {
@@ -1019,11 +1102,52 @@
       }, 90);
     }
 
-    ['name-source', 'index-folders', 'index-files', 'index-pad', 'prefix-course', 'course-label-mode', 'custom-course-label', 'separator', 'custom-template', 'clean-human-noise', 'cleanup-mark-duplicates', 'cleanup-markdown-body', 'cleanup-heading-underscores', 'cleanup-glued-prefixes', 'cleanup-dedupe-files', 'cleanup-dedupe-labels', 'link-format', 'html-snapshots', 'concurrency', 'max-file-mb', 'skip-known', 'zip-name', 'zip-exclude-personal']
+    ['naming-verbosity', 'folder-template', 'custom-template', 'clean-human-noise', 'cleanup-mark-duplicates', 'cleanup-markdown-body', 'cleanup-heading-underscores', 'cleanup-glued-prefixes', 'cleanup-dedupe-files', 'cleanup-dedupe-labels', 'link-format', 'html-snapshots', 'concurrency', 'max-file-mb', 'skip-known', 'zip-name', 'zip-exclude-personal']
       .forEach((id) => {
         $(id).addEventListener('input', refreshNamingPreview);
         $(id).addEventListener('change', refreshNamingPreview);
       });
+    document.querySelectorAll('.folder-preset').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        $('folder-template').value = btn.dataset.tpl || '';
+        refreshNamingPreview();
+      });
+    });
+    document.querySelectorAll('.tpl-preset').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        $('custom-template').value = btn.dataset.tpl || '';
+        refreshNamingPreview();
+      });
+    });
+    document.querySelectorAll('.tpl-add').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const kind = btn.dataset.add;
+        const sep = ' - ';
+        let cur = ($('custom-template').value || '').trim();
+        if (!cur) cur = '{file}';
+        if (kind === 'course_short' && !/\{course_short(?::[^}]*)?\}/i.test(cur)) {
+          cur = `{course_short}${sep}${cur}`;
+        } else if (kind === 'course' && !/\{course(?::[^}]*)?\}/i.test(cur)) {
+          cur = `{course}${sep}${cur}`;
+        } else if (kind === 'index' && !/\{index(?::[^}]*)?\}/i.test(cur)) {
+          if (/\{(?:file|title|orig)(?::[^}]*)?\}/i.test(cur)) {
+            cur = cur.replace(/(\{(?:file|title|orig)(?::[^}]*)?\})/i, '{index} $1');
+          } else {
+            cur = `{index} ${cur}`;
+          }
+        } else if (kind === 'week' && !/\{week(?:[\s_]*no\.?)?\}/i.test(cur)) {
+          cur = /\{(?:file|title|orig)(?::[^}]*)?\}/i.test(cur)
+            ? cur.replace(/(\{(?:file|title|orig)(?::[^}]*)?\})/i, `W{week}${sep}$1`)
+            : `${cur}${sep}W{week}`;
+        } else if (kind === 'date' && !/\{date\}/i.test(cur)) {
+          cur = /\{(?:file|title|orig)(?::[^}]*)?\}/i.test(cur)
+            ? cur.replace(/(\{(?:file|title|orig)(?::[^}]*)?\})/i, `{date}${sep}$1`)
+            : `{date}${sep}${cur}`;
+        }
+        $('custom-template').value = cur;
+        refreshNamingPreview();
+      });
+    });
 
     async function runOfflineCleanup(dryRun) {
       const msg = $('cleanup-local-msg');
@@ -1043,7 +1167,8 @@
         const dupInfo = res.duplicateGroups && res.duplicateGroups.length > 0
           ? ` · ${res.duplicateGroups.length} duplicate group(s) — see Console for kept files`
           : '';
-        msg.textContent = `${prefix}: ${res.markdownCleaned} Markdown cleaned, ${res.renamed} renamed, ${res.deduplicated} deduplicated (${fmtBytes(res.bytesSaved)})${dupInfo}.`;
+        const rerenderPart = res.markdownRerendered > 0 ? `${res.markdownRerendered} re-rendered from raw HTML, ` : '';
+        msg.textContent = `${prefix}: ${rerenderPart}${res.markdownCleaned} Markdown cleaned, ${res.renamed} renamed, ${res.deduplicated} deduplicated (${fmtBytes(res.bytesSaved)})${dupInfo}.`;
         msg.className = 'msg ok';
       } catch (e) {
         msg.textContent = 'Offline cleanup failed: ' + e.message;
@@ -1056,6 +1181,7 @@
     $('reset-naming-btn').addEventListener('click', () => {
       applyNamingForm({
         fileNameSource: 'site',
+        verbosity: 'full',
         indexFolders: true,
         indexFiles: false,
         indexPadWidth: 2,
@@ -1065,6 +1191,7 @@
         separator: ' - ',
         customTemplate: '',
         cleanHumanNoise: false,
+        shortenWeekLabels: false,
       });
       applyCleanupForm({
         markDuplicates: true,
@@ -1235,16 +1362,73 @@
       $('courses-empty').classList.toggle('hidden', list.length > 0);
       wrap.classList.toggle('hidden', list.length === 0);
       for (const c of list) {
-        const label = document.createElement('label');
-        label.className = 'course-item';
+        const row = document.createElement('div');
+        row.className = 'course-item';
+        row.style.justifyContent = 'space-between';
+        row.style.gap = '8px';
+
+        const left = document.createElement('label');
+        left.style.display = 'flex';
+        left.style.alignItems = 'center';
+        left.style.gap = '8px';
+        left.style.flex = '1';
+        left.style.margin = '0';
+        left.style.cursor = 'pointer';
         const cb = document.createElement('input');
         cb.type = 'checkbox';
         cb.value = String(c.id);
+        cb.style.width = 'auto';
         cb.addEventListener('change', updateCourseButtons);
         const span = document.createElement('span');
         span.textContent = `[${c.id}] ${c.fullname}`;
-        label.append(cb, span);
-        wrap.appendChild(label);
+        left.append(cb, span);
+
+        const right = document.createElement('div');
+        right.className = 'row';
+        right.style.gap = '4px';
+        right.style.flexShrink = '0';
+
+        const aliasInput = document.createElement('input');
+        aliasInput.type = 'text';
+        aliasInput.placeholder = c.shortname ? `Short: ${c.shortname}` : 'Short alias…';
+        aliasInput.title = 'Optional custom short alias for this course (used by {course_short} and course folder)';
+        aliasInput.value = courseAliasesMap[String(c.id)] || '';
+        aliasInput.style.width = '155px';
+        aliasInput.style.padding = '4px 7px';
+        aliasInput.style.fontSize = '0.75rem';
+        aliasInput.addEventListener('input', () => {
+          const v = aliasInput.value.trim();
+          if (v) courseAliasesMap[String(c.id)] = v;
+          else delete courseAliasesMap[String(c.id)];
+          refreshNamingPreview();
+        });
+
+        const shortenBtn = document.createElement('button');
+        shortenBtn.type = 'button';
+        shortenBtn.className = 'ghost';
+        shortenBtn.textContent = 'Shorten';
+        shortenBtn.title = 'Attempt to auto-shorten this course name offline (preserves NVidia, PyTorch, CUDA, AI, etc.)';
+        shortenBtn.style.padding = '4px 8px';
+        shortenBtn.style.fontSize = '0.72rem';
+        shortenBtn.addEventListener('click', async () => {
+          try {
+            const res = await api('/api/naming/shorten-course', {
+              method: 'POST',
+              body: JSON.stringify({ fullname: c.fullname, shortname: c.shortname }),
+            });
+            if (res.suggested) {
+              aliasInput.value = res.suggested;
+              courseAliasesMap[String(c.id)] = res.suggested;
+              refreshNamingPreview();
+            }
+          } catch {
+            // ignore transient error
+          }
+        });
+
+        right.append(aliasInput, shortenBtn);
+        row.append(left, right);
+        wrap.appendChild(row);
       }
       updateCourseButtons();
     }
@@ -1570,6 +1754,150 @@
     });
     evSource.onerror = () => { $('sse-dot').style.background = 'var(--warn)'; };
 
+    function renderProfilesUI(profiles, activeId, flatArchive) {
+      const sel = $('profile-select');
+      sel.innerHTML = '';
+      if (!profiles || profiles.length === 0) {
+        const opt = document.createElement('option');
+        opt.value = '';
+        opt.textContent = 'Default (single site · ./courses)';
+        sel.appendChild(opt);
+        $('delete-profile-btn').classList.add('hidden');
+      } else {
+        for (const p of profiles) {
+          const opt = document.createElement('option');
+          opt.value = p.id;
+          opt.textContent = `${p.label} (${p.useSharedSettings ? 'shared toolset' : 'custom toolset'})`;
+          if (p.id === activeId) opt.selected = true;
+          sel.appendChild(opt);
+        }
+        $('delete-profile-btn').classList.toggle('hidden', !activeId);
+      }
+      const flatBanner = $('flat-migrate-banner');
+      if (flatArchive && flatArchive.isFlat) {
+        $('flat-migrate-text').textContent = `Legacy flat courses detected directly in courses/ (${(flatArchive.courseFolders || []).length} course(s)). Organize into a site folder for multi-Moodle isolation (0 requests).`;
+        flatBanner.classList.remove('hidden');
+      } else {
+        flatBanner.classList.add('hidden');
+      }
+    }
+
+    async function reloadAllStatus() {
+      const status = await api('/api/status');
+      renderProfilesUI(status.profiles || [], status.activeProfileId, status.flatArchive);
+      $('moodle-url').value = status.baseUrl || '';
+      $('out-dir').value = status.outDir || '';
+      if (status.hasEnvCredentials) {
+        $('env-login-btn').classList.remove('hidden');
+        $('env-login-btn').textContent = status.envAuthType === 'cookies' ? 'Use .env (cookies)' : 'Use .env';
+      } else {
+        $('env-login-btn').classList.add('hidden');
+      }
+      if (status.probe) {
+        renderProbe(status.probe);
+        updateRequestPill(status.requestStats, status.probe, status.rollingStats, status.requestWindowDays);
+      } else {
+        $('probe-box').classList.add('hidden');
+        if (status.requestStats) updateRequestPill(status.requestStats, null, status.rollingStats, status.requestWindowDays);
+      }
+      if (status.naming) applyNamingForm(status.naming);
+      if (status.cleanup) applyCleanupForm(status.cleanup);
+      if (status.linkFormat) $('link-format').value = status.linkFormat;
+      if (typeof status.includeHtmlSnapshots === 'boolean') $('html-snapshots').checked = status.includeHtmlSnapshots;
+      if (typeof status.concurrency === 'number') $('concurrency').value = String(status.concurrency);
+      if (typeof status.maxFileSizeMb === 'number') $('max-file-mb').value = String(status.maxFileSizeMb);
+      if (typeof status.skipKnownModules === 'boolean') $('skip-known').checked = status.skipKnownModules;
+      if (status.zipNameTemplate) $('zip-name').value = status.zipNameTemplate;
+      if (typeof status.zipExcludePersonal === 'boolean') $('zip-exclude-personal').checked = status.zipExcludePersonal;
+      renderFilterGrid(status.filters || {});
+      renderNamingPreview(status.namingPreview || []);
+      setAuthState(Boolean(status.authenticated), status.userHint);
+      if (status.authenticated) {
+        await loadCourses();
+      } else {
+        $('course-list').innerHTML = '';
+        $('course-list').classList.add('hidden');
+      }
+    }
+
+    $('add-profile-toggle-btn').addEventListener('click', () => {
+      $('add-profile-panel').classList.toggle('hidden');
+    });
+    $('cancel-profile-btn').addEventListener('click', () => {
+      $('add-profile-panel').classList.add('hidden');
+    });
+    $('save-profile-btn').addEventListener('click', async () => {
+      const label = $('new-profile-label').value.trim();
+      const baseUrl = $('new-profile-url').value.trim();
+      const outDir = $('new-profile-outdir').value.trim();
+      const authRef = $('new-profile-env').value.trim();
+      const useSharedSettings = $('new-profile-shared').checked;
+      if (!baseUrl) {
+        $('probe-msg').textContent = 'Enter a Moodle URL for the new site profile.';
+        $('probe-msg').className = 'msg err';
+        return;
+      }
+      const isCookiesRef = /\.txt$/i.test(authRef) || /cookies/i.test(authRef);
+      try {
+        await api('/api/profiles/save', {
+          method: 'POST',
+          body: JSON.stringify({
+            label: label || undefined,
+            baseUrl,
+            outDir: outDir || undefined,
+            envFile: authRef && !isCookiesRef ? authRef : undefined,
+            cookiesFile: authRef && isCookiesRef ? authRef : undefined,
+            useSharedSettings,
+            setActive: true,
+          }),
+        });
+        $('add-profile-panel').classList.add('hidden');
+        $('new-profile-label').value = '';
+        $('new-profile-url').value = '';
+        $('new-profile-outdir').value = '';
+        $('new-profile-env').value = '';
+        await reloadAllStatus();
+      } catch (e) {
+        $('probe-msg').textContent = e.message;
+        $('probe-msg').className = 'msg err';
+      }
+    });
+    $('profile-select').addEventListener('change', async () => {
+      const id = $('profile-select').value;
+      if (!id) return;
+      try {
+        await api('/api/profiles/select', { method: 'POST', body: JSON.stringify({ id }) });
+        await reloadAllStatus();
+      } catch (e) {
+        $('probe-msg').textContent = e.message;
+        $('probe-msg').className = 'msg err';
+      }
+    });
+    $('delete-profile-btn').addEventListener('click', async () => {
+      const id = $('profile-select').value;
+      if (!id) return;
+      try {
+        await api('/api/profiles/delete', { method: 'POST', body: JSON.stringify({ id }) });
+        await reloadAllStatus();
+      } catch (e) {
+        $('probe-msg').textContent = e.message;
+        $('probe-msg').className = 'msg err';
+      }
+    });
+    $('migrate-flat-btn').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/profiles/migrate', { method: 'POST', body: JSON.stringify({}) });
+        $('probe-msg').textContent = res.migrated
+          ? `Migrated ${res.movedItems.length} item(s) into ${res.targetOutDir} (0 requests).`
+          : 'No flat courses needed migration.';
+        $('probe-msg').className = 'msg ok';
+        await reloadAllStatus();
+      } catch (e) {
+        $('probe-msg').textContent = e.message;
+        $('probe-msg').className = 'msg err';
+      }
+    });
+
     (async function init() {
       const gateKey = 'moodle-archiver-live-ack';
       const gate = $('confirm-gate');
@@ -1588,36 +1916,10 @@
         });
       }
 
-      const [status, logData] = await Promise.all([api('/api/status'), api('/api/logs')]);
-      $('moodle-url').value = status.baseUrl || '';
-      $('out-dir').value = status.outDir || '';
-      if (status.hasEnvCredentials) {
-        $('env-login-btn').classList.remove('hidden');
-        $('env-login-btn').textContent = status.envAuthType === 'cookies' ? 'Use .env (cookies)' : 'Use .env';
-      }
-      if (status.probe) {
-        renderProbe(status.probe);
-        updateRequestPill(status.requestStats, status.probe, status.rollingStats, status.requestWindowDays);
-      } else if (status.requestStats) {
-        updateRequestPill(status.requestStats, null, status.rollingStats, status.requestWindowDays);
-      }
-      if (status.naming) applyNamingForm(status.naming);
-      if (status.cleanup) applyCleanupForm(status.cleanup);
-      if (status.linkFormat) $('link-format').value = status.linkFormat;
-      if (typeof status.includeHtmlSnapshots === 'boolean') $('html-snapshots').checked = status.includeHtmlSnapshots;
-      if (typeof status.concurrency === 'number') $('concurrency').value = String(status.concurrency);
-      if (typeof status.maxFileSizeMb === 'number') $('max-file-mb').value = String(status.maxFileSizeMb);
-      if (typeof status.skipKnownModules === 'boolean') $('skip-known').checked = status.skipKnownModules;
-      if (status.zipNameTemplate) $('zip-name').value = status.zipNameTemplate;
-      if (typeof status.zipExcludePersonal === 'boolean') $('zip-exclude-personal').checked = status.zipExcludePersonal;
-      renderFilterGrid(status.filters || {});
-      renderNamingPreview(status.namingPreview || []);
+      const logData = await api('/api/logs');
       logs = logData.logs || [];
       renderLogs();
-      if (status.authenticated) {
-        setAuthState(true, status.userHint);
-        await loadCourses();
-      }
+      await reloadAllStatus();
     })();
   </script>
 </body>

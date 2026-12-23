@@ -9,6 +9,7 @@ export * from './client.js';
 export * from './mobile.js';
 export * from './scanner.js';
 export * from './manifest.js';
+export * from './profiles.js';
 export * from './obsidian.js';
 export * from './cleanup.js';
 export * from './zip.js';

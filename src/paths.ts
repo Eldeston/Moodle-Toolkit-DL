@@ -130,14 +130,24 @@ export function isSafeRelativePath(relativePath: unknown): relativePath is strin
 }
 
 /**
- * Resolve a relative path inside baseDir (throwing on traversal) and apply the Windows
- * extended-length path prefix when requested and running on win32.
+ * Strip Windows extended-length prefixes (`\\?\` or `\\?\UNC\`) for clean path comparisons.
  */
-export function toFsPath(baseDir: string, relativePath: string, useLongPaths = false): string {
-  const resolved = path.resolve(baseDir, ...relativePath.split('/').filter(Boolean));
-  if (!isPathInside(baseDir, resolved)) {
-    throw new Error(`Refusing to write outside the output folder: ${relativePath}`);
+export function stripLongPathPrefix(absPath: string): string {
+  if (absPath.startsWith('\\\\?\\UNC\\')) {
+    return `\\\\${absPath.slice(8)}`;
   }
+  if (absPath.startsWith('\\\\?\\')) {
+    return absPath.slice(4);
+  }
+  return absPath;
+}
+
+/**
+ * Apply Windows extended-length path prefix (`\\?\` or `\\?\UNC\`) to an absolute path
+ * so Node.js `fs` calls work cleanly even beyond Windows' 260-char MAX_PATH limit.
+ */
+export function toLongFsPath(absPath: string, useLongPaths = process.platform === 'win32'): string {
+  const resolved = path.resolve(stripLongPathPrefix(absPath));
   if (useLongPaths && process.platform === 'win32' && !resolved.startsWith('\\\\?\\')) {
     if (resolved.startsWith('\\\\')) {
       return `\\\\?\\UNC\\${resolved.slice(2)}`;
@@ -148,11 +158,24 @@ export function toFsPath(baseDir: string, relativePath: string, useLongPaths = f
 }
 
 /**
+ * Resolve a relative path inside baseDir (throwing on traversal) and apply the Windows
+ * extended-length path prefix when requested and running on win32.
+ */
+export function toFsPath(baseDir: string, relativePath: string, useLongPaths = false): string {
+  const cleanBase = stripLongPathPrefix(baseDir);
+  const resolved = path.resolve(cleanBase, ...relativePath.split('/').filter(Boolean));
+  if (!isPathInside(cleanBase, resolved)) {
+    throw new Error(`Refusing to write outside the output folder: ${relativePath}`);
+  }
+  return toLongFsPath(resolved, useLongPaths);
+}
+
+/**
  * Guard against path traversal when serving or reading files from a root directory.
  */
 export function isPathInside(rootDir: string, candidatePath: string): boolean {
-  const root = path.resolve(rootDir);
-  const target = path.resolve(candidatePath);
+  const root = path.resolve(stripLongPathPrefix(rootDir));
+  const target = path.resolve(stripLongPathPrefix(candidatePath));
   if (process.platform === 'win32') {
     const r = root.toLowerCase();
     const t = target.toLowerCase();

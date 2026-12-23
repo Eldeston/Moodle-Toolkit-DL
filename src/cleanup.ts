@@ -4,29 +4,43 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { applyMarkdownCleanup } from './html.js';
 import {
+  AUDITS_DIRNAME,
   COURSE_AUDIT_FILENAME,
   MANIFEST_FILENAME,
   REQUEST_HISTORY_FILENAME,
   SETTINGS_FILENAME,
   SITE_CACHE_FILENAME,
+  computeFormatSignature,
+  getAuditsDir,
+  getManifestPath,
+  getRequestHistoryPath,
+  getSettingsPath,
+  getSiteCachePath,
   loadCourseAudit,
   loadManifest,
   saveCourseAudit,
   saveManifest,
 } from './manifest.js';
 import {
+  applyVerbosityToStem,
   cleanHumanErrorNoise,
   fixGluedAcademicPrefixes,
+  formatFolderSegment,
+  formatLayeredFileName,
+  getVerbosityProfile,
   isCodeOrDataExtension,
   resolveCleanupSettings,
+  resolveCourseFolderName,
   resolveNamingSettings,
+  trimStemAtWordBoundary,
 } from './naming.js';
 import { ROOT_INDEX_FILENAME, indexFileName, markdownRelativeLink } from './obsidian.js';
-import { isPathInside, joinRelativePath, sanitizeSegment, toFsPath } from './paths.js';
-import type { CleanupSettings, DuplicateGroupReport, NamingSettings } from './types.js';
+import { isPathInside, joinRelativePath, sanitizeSegment, toFsPath, toLongFsPath } from './paths.js';
+import { scanCourseFromRawHtml } from './scanner.js';
+import type { CleanupSettings, DuplicateGroupReport, NamingSettings, NamingVerbosity } from './types.js';
 
 export interface CleanupRiskItem {
-  setting: keyof CleanupSettings | 'cleanHumanNoise';
+  setting: keyof CleanupSettings | 'cleanHumanNoise' | 'verbosity' | 'shortenWeekLabels';
   label: string;
   effect: string;
 }
@@ -41,6 +55,25 @@ export function describeCleanupRisks(
 ): CleanupRiskItem[] {
   const c = resolveCleanupSettings(raw);
   const risks: CleanupRiskItem[] = [];
+  if (rawNaming?.verbosity && rawNaming.verbosity !== 'full') {
+    const descByLevel: Record<Exclude<NamingVerbosity, 'full'>, string> = {
+      balanced: 'Strips redundant parent course/week prefixes from filenames and caps folder/file names at word boundaries (64/80 chars; protects code/data files).',
+      compact: 'Uses course shortnames, abbreviates academic words (Intro, Lec, Assign, Wkshp), strips redundant parent prefixes, and caps segments (44/56 chars; protects code/data files).',
+      minimal: 'Applies all Compact rules plus drops filler words and caps segments tightly (28/40 chars) for shortest Windows paths (full titles remain in Index.md; code/data files stay protected).',
+    };
+    risks.push({
+      setting: 'verbosity',
+      label: `Shorten naming schema (${rawNaming.verbosity})`,
+      effect: descByLevel[rawNaming.verbosity],
+    });
+  }
+  if (rawNaming?.shortenWeekLabels) {
+    risks.push({
+      setting: 'shortenWeekLabels',
+      label: 'Shorten Week labels (Week XX -> WXX)',
+      effect: 'Shortens "Week XX" and multi-week ranges ("Week 3 & Week 5", "Weeks 3, 4 & 5") into "WXX" / "W03 & W05" using your chosen separator (protects code/data files).',
+    });
+  }
   if (rawNaming?.cleanHumanNoise) {
     risks.push({
       setting: 'cleanHumanNoise',
@@ -94,6 +127,8 @@ export interface OfflineCleanupOptions {
   courseFolders?: string[];
   /** Preview changes without modifying any file on disk. */
   dryRun?: boolean;
+  /** Re-render existing Markdown files directly from `.audits/raw-html/` snapshots when present (default: true, 0 requests). */
+  rerenderFromRawHtml?: boolean;
   useLongPaths?: boolean;
 }
 
@@ -101,6 +136,7 @@ export interface OfflineCleanupSummary {
   outDir: string;
   dryRun: boolean;
   coursesScanned: number;
+  markdownRerendered: number;
   markdownCleaned: number;
   renamed: number;
   deduplicated: number;
@@ -121,7 +157,16 @@ const PROTECTED_META_FILENAMES = new Set([
 
 function formatLocalNameOffline(
   rawName: string,
-  options: { isFolder: boolean; ext?: string; cleanGluedPrefixes: boolean; cleanHumanNoise: boolean },
+  options: {
+    isFolder: boolean;
+    ext?: string;
+    cleanGluedPrefixes: boolean;
+    cleanHumanNoise: boolean;
+    shortenWeekLabels: boolean;
+    separator?: string;
+    verbosity: NamingVerbosity;
+    parents?: { courseShortName?: string; sectionTitle?: string; subsectionTitle?: string };
+  },
 ): string {
   const leadMatch = rawName.match(/^(\d{2,3}\s+)(.+)$/);
   const leadPrefix = leadMatch ? leadMatch[1]! : '';
@@ -133,13 +178,31 @@ function formatLocalNameOffline(
   if (options.cleanHumanNoise) {
     body = cleanHumanErrorNoise(body, { isFolder: options.isFolder, ext: options.ext });
   }
+  if (options.verbosity !== 'full' || options.shortenWeekLabels) {
+    body = applyVerbosityToStem(body, options.verbosity, {
+      isFolder: options.isFolder,
+      ext: options.ext,
+      separator: options.separator,
+      shortenWeekLabels: options.shortenWeekLabels,
+      parents: options.parents,
+    });
+    if (options.verbosity !== 'full') {
+      const profile = getVerbosityProfile(options.verbosity);
+      const maxBody = options.isFolder
+        ? Math.max(12, profile.folderMaxLength - leadPrefix.length)
+        : Math.max(12, profile.fileMaxLength - leadPrefix.length - (options.ext?.length ?? 0));
+      if (options.isFolder || !isCodeOrDataExtension(options.ext)) {
+        body = trimStemAtWordBoundary(body, maxBody);
+      }
+    }
+  }
   return `${leadPrefix}${body}`;
 }
 
 async function sha1File(absPath: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const hash = crypto.createHash('sha1');
-    const stream = createReadStream(absPath);
+    const stream = createReadStream(toLongFsPath(absPath));
     stream.on('data', (chunk) => hash.update(chunk));
     stream.on('error', reject);
     stream.on('end', () => resolve(hash.digest('hex')));
@@ -147,15 +210,17 @@ async function sha1File(absPath: string): Promise<string> {
 }
 
 async function moveFileSafe(oldAbs: string, newAbs: string): Promise<void> {
-  if (oldAbs === newAbs) return;
-  await fs.mkdir(path.dirname(newAbs), { recursive: true });
-  if (process.platform === 'win32' && oldAbs.toLowerCase() === newAbs.toLowerCase()) {
-    const tmp = `${oldAbs}.renaming-${Date.now()}.tmp`;
-    await fs.rename(oldAbs, tmp);
-    await fs.rename(tmp, newAbs);
+  const fromPath = toLongFsPath(oldAbs);
+  const toPath = toLongFsPath(newAbs);
+  if (fromPath === toPath) return;
+  await fs.mkdir(path.dirname(toPath), { recursive: true });
+  if (process.platform === 'win32' && fromPath.toLowerCase() === toPath.toLowerCase()) {
+    const tmp = `${fromPath}.renaming-${Date.now()}.tmp`;
+    await fs.rename(fromPath, tmp);
+    await fs.rename(tmp, toPath);
     return;
   }
-  await fs.rename(oldAbs, newAbs);
+  await fs.rename(fromPath, toPath);
 }
 
 interface WalkedFile {
@@ -168,7 +233,7 @@ interface WalkedFile {
 async function walkFiles(dirAbs: string, relDir: string, out: WalkedFile[]): Promise<void> {
   let entries;
   try {
-    entries = await fs.readdir(dirAbs, { withFileTypes: true });
+    entries = await fs.readdir(toLongFsPath(dirAbs), { withFileTypes: true });
   } catch {
     return;
   }
@@ -180,7 +245,7 @@ async function walkFiles(dirAbs: string, relDir: string, out: WalkedFile[]): Pro
       await walkFiles(childAbs, childRel, out);
     } else if (ent.isFile()) {
       try {
-        const st = await fs.stat(childAbs);
+        const st = await fs.stat(toLongFsPath(childAbs));
         out.push({ relPath: childRel, absPath: childAbs, name: ent.name, size: st.size });
       } catch {
         // Ignore vanished file.
@@ -248,7 +313,10 @@ export async function cleanExistingArchive(
   const resolvedOut = path.resolve(outDir);
   const cleanup = resolveCleanupSettings(options.cleanup);
   const naming = options.naming ? resolveNamingSettings(options.naming) : undefined;
-  const shouldFormatNames = Boolean(cleanup.cleanGluedPrefixes || naming?.cleanHumanNoise);
+  const activeVerbosity: NamingVerbosity = naming?.verbosity ?? 'full';
+  const shouldFormatNames = Boolean(
+    naming || cleanup.cleanGluedPrefixes,
+  );
   const dryRun = Boolean(options.dryRun);
   const useLongPaths = options.useLongPaths ?? process.platform === 'win32';
 
@@ -256,6 +324,7 @@ export async function cleanExistingArchive(
     outDir: resolvedOut,
     dryRun,
     coursesScanned: 0,
+    markdownRerendered: 0,
     markdownCleaned: 0,
     renamed: 0,
     deduplicated: 0,
@@ -285,8 +354,9 @@ export async function cleanExistingArchive(
   const manifest = await loadManifest(resolvedOut, '');
   let manifestDirty = false;
 
-  for (const courseFolder of courseFolders) {
-    const courseAbs = path.resolve(resolvedOut, courseFolder);
+  for (const initialCourseFolder of courseFolders) {
+    let courseFolder = initialCourseFolder;
+    let courseAbs = path.resolve(resolvedOut, courseFolder);
     if (!isPathInside(resolvedOut, courseAbs)) continue;
     summary.coursesScanned += 1;
 
@@ -294,13 +364,34 @@ export async function cleanExistingArchive(
     let auditDirty = false;
     const renameOps: Array<{ oldRel: string; newRel: string }> = [];
 
-    // 1. Offline filename & folder formatting (glued prefixes and/or copy-paste/underscore noise;
+    // Build lookup maps from _audit.json metadata so offline reformatting is lossless in BOTH directions
+    // (e.g. full -> compact -> minimal -> back to full) with 0 Moodle HTTP requests.
+    const auditByLocalPath = new Map<string, NonNullable<typeof audit>['items'][string]>();
+    const sectionTitleBySeg = new Map<string, string>();
+    const subsectionTitleByPath = new Map<string, string>();
+    if (audit) {
+      for (const entry of Object.values(audit.items)) {
+        if (entry.duplicateOf) continue;
+        auditByLocalPath.set(entry.localPath.toLowerCase(), entry);
+        const parts = entry.localPath.split('/');
+        if (parts.length >= 2 && entry.sectionTitle && !sectionTitleBySeg.has(parts[0]!.toLowerCase())) {
+          sectionTitleBySeg.set(parts[0]!.toLowerCase(), entry.sectionTitle);
+        }
+        if (parts.length >= 3 && entry.subsectionTitle) {
+          const subKey = `${parts[0]}/${parts[1]}`.toLowerCase();
+          if (!subsectionTitleByPath.has(subKey)) subsectionTitleByPath.set(subKey, entry.subsectionTitle);
+        }
+      }
+    }
+
+    // 1. Offline filename & folder formatting (verbosity levels, naming settings, glued prefixes, copy-paste noise;
     //    files first, then directories bottom-up so child paths stay valid and index links stay intact).
     if (shouldFormatNames) {
-      const renameDirRecursive = async (dirAbs: string, relDir: string): Promise<void> => {
+      const prefix = `${courseFolder}/`;
+      const renameDirRecursive = async (dirAbs: string, relDir: string, depth: number): Promise<void> => {
         let entries;
         try {
-          entries = await fs.readdir(dirAbs, { withFileTypes: true });
+          entries = await fs.readdir(toLongFsPath(dirAbs, useLongPaths), { withFileTypes: true });
         } catch {
           return;
         }
@@ -308,14 +399,34 @@ export async function cleanExistingArchive(
           if (ent.name.startsWith('.') || SKIP_DIRS.has(ent.name) || ent.name === COURSE_AUDIT_FILENAME) continue;
           const childAbs = path.join(dirAbs, ent.name);
           const childRel = joinRelativePath([relDir, ent.name]);
+          const localChildRel = childRel.startsWith(prefix) ? childRel.slice(prefix.length) : childRel;
           if (ent.isDirectory()) {
-            await renameDirRecursive(childAbs, childRel);
-            const formatted = formatLocalNameOffline(ent.name, {
-              isFolder: true,
-              cleanGluedPrefixes: cleanup.cleanGluedPrefixes,
-              cleanHumanNoise: Boolean(naming?.cleanHumanNoise),
-            });
-            const fixed = sanitizeSegment(formatted, { fallback: ent.name });
+            await renameDirRecursive(childAbs, childRel, depth + 1);
+            let fixed = ent.name;
+            const leadNumMatch = ent.name.match(/^(\d{2,3})\s+/);
+            const parsedOrder = leadNumMatch ? Number(leadNumMatch[1]) : undefined;
+            const origTitle =
+              depth === 0
+                ? sectionTitleBySeg.get(ent.name.toLowerCase())
+                : depth === 1
+                  ? subsectionTitleByPath.get(localChildRel.toLowerCase())
+                  : undefined;
+
+            if (naming && origTitle) {
+              fixed = formatFolderSegment(origTitle, parsedOrder, naming, cleanup);
+            } else if (cleanup.cleanGluedPrefixes || naming?.cleanHumanNoise || naming?.shortenWeekLabels || activeVerbosity !== 'full') {
+              const formatted = formatLocalNameOffline(ent.name, {
+                isFolder: true,
+                cleanGluedPrefixes: cleanup.cleanGluedPrefixes,
+                cleanHumanNoise: Boolean(naming?.cleanHumanNoise),
+                shortenWeekLabels: Boolean(naming?.shortenWeekLabels),
+                separator: naming?.separator,
+                verbosity: activeVerbosity,
+              });
+              const maxFolderLen = getVerbosityProfile(activeVerbosity).folderMaxLength;
+              fixed = sanitizeSegment(formatted, { maxLength: maxFolderLen, fallback: ent.name });
+            }
+
             if (fixed !== ent.name) {
               const nextRel = joinRelativePath([relDir, fixed]);
               const nextAbs = toFsPath(resolvedOut, nextRel, useLongPaths);
@@ -324,12 +435,12 @@ export async function cleanExistingArchive(
                 if (!dryRun) {
                   await moveFileSafe(childAbs, nextAbs);
                   // Also rename the folder's matching "<Old> Index.md" -> "<New> Index.md".
-                  const oldIdxName = indexFileName(ent.name);
-                  const newIdxName = indexFileName(fixed);
-                  const oldIdxAbs = toFsPath(resolvedOut, joinRelativePath([nextRel, oldIdxName]), useLongPaths);
-                  const newIdxAbs = toFsPath(resolvedOut, joinRelativePath([nextRel, newIdxName]), useLongPaths);
-                  const hasOldIdx = await fs.access(oldIdxAbs).then(() => true).catch(() => false);
-                  if (hasOldIdx && oldIdxName !== newIdxName) {
+                  const dirFiles = await fs.readdir(nextAbs).catch(() => [] as string[]);
+                  const oldIdxName = dirFiles.find((fn) => fn.endsWith(' Index.md'));
+                  const newIdxName = indexFileName(fixed, activeVerbosity);
+                  if (oldIdxName && oldIdxName !== newIdxName) {
+                    const oldIdxAbs = toFsPath(resolvedOut, joinRelativePath([nextRel, oldIdxName]), useLongPaths);
+                    const newIdxAbs = toFsPath(resolvedOut, joinRelativePath([nextRel, newIdxName]), useLongPaths);
                     await moveFileSafe(oldIdxAbs, newIdxAbs);
                     renameOps.push({
                       oldRel: joinRelativePath([childRel, oldIdxName]),
@@ -341,36 +452,130 @@ export async function cleanExistingArchive(
                 summary.renamed += 1;
                 summary.details.push(`Renamed folder: ${childRel} -> ${nextRel}`);
               }
+            } else if (activeVerbosity !== 'full' || naming) {
+              // Even if the folder itself didn't rename, ensure its "<Folder> Index.md" matches the active verbosity.
+              const dirFiles = await fs.readdir(toLongFsPath(childAbs, useLongPaths)).catch(() => [] as string[]);
+              const oldIdxName = dirFiles.find((fn) => fn.endsWith(' Index.md'));
+              const newIdxName = indexFileName(ent.name, activeVerbosity);
+              if (oldIdxName && oldIdxName !== newIdxName) {
+                const oldIdxRel = joinRelativePath([childRel, oldIdxName]);
+                const newIdxRel = joinRelativePath([childRel, newIdxName]);
+                if (!dryRun) {
+                  await moveFileSafe(
+                    toFsPath(resolvedOut, oldIdxRel, useLongPaths),
+                    toFsPath(resolvedOut, newIdxRel, useLongPaths),
+                  );
+                }
+                renameOps.push({ oldRel: oldIdxRel, newRel: newIdxRel });
+                summary.renamed += 1;
+                summary.details.push(`Renamed index: ${oldIdxRel} -> ${newIdxRel}`);
+              }
             }
           } else if (ent.isFile() && !ent.name.endsWith(' Index.md') && !PROTECTED_META_FILENAMES.has(ent.name)) {
             const ext = path.posix.extname(ent.name);
             const stem = ext ? ent.name.slice(0, -ext.length) : ent.name;
-            const fixedStem = formatLocalNameOffline(stem, {
-              isFolder: false,
-              ext,
-              cleanGluedPrefixes: cleanup.cleanGluedPrefixes,
-              cleanHumanNoise: Boolean(naming?.cleanHumanNoise),
-            });
-            if (fixedStem !== stem) {
-              const fixedName = sanitizeSegment(`${fixedStem}${ext}`, { isFile: true, fallback: ent.name });
-              if (fixedName !== ent.name) {
-                const nextRel = joinRelativePath([relDir, fixedName]);
-                const nextAbs = toFsPath(resolvedOut, nextRel, useLongPaths);
-                const exists = await fs.access(nextAbs).then(() => true).catch(() => false);
-                if (!exists) {
-                  if (!dryRun) await moveFileSafe(childAbs, nextAbs);
-                  renameOps.push({ oldRel: childRel, newRel: nextRel });
-                  summary.renamed += 1;
-                  summary.details.push(`Renamed file: ${childRel} -> ${nextRel}`);
-                }
+            const auditEntry = auditByLocalPath.get(localChildRel.toLowerCase());
+            let fixedName = ent.name;
+
+            if (naming && auditEntry && !auditEntry.isMetaFile) {
+              fixedName = formatLayeredFileName(
+                {
+                  courseId: audit!.courseId,
+                  courseName: audit!.courseName,
+                  courseShortName: audit!.courseShortName,
+                  sectionTitle: auditEntry.sectionTitle,
+                  subsectionTitle: auditEntry.subsectionTitle,
+                  orderIndex: auditEntry.orderIndex,
+                  siteTitle: auditEntry.title,
+                  originalFilename: auditEntry.originalFilename ?? ent.name,
+                  ext: ext || undefined,
+                  isMetaFile: auditEntry.isMetaFile,
+                  moodleDate: auditEntry.moodleDate,
+                },
+                naming,
+                cleanup,
+              );
+            } else if (cleanup.cleanGluedPrefixes || naming?.cleanHumanNoise || naming?.shortenWeekLabels || activeVerbosity !== 'full') {
+              const fixedStem = formatLocalNameOffline(stem, {
+                isFolder: false,
+                ext,
+                cleanGluedPrefixes: cleanup.cleanGluedPrefixes,
+                cleanHumanNoise: Boolean(naming?.cleanHumanNoise),
+                shortenWeekLabels: Boolean(naming?.shortenWeekLabels),
+                separator: naming?.separator,
+                verbosity: activeVerbosity,
+                parents: {
+                  courseShortName: audit?.courseShortName,
+                  sectionTitle: auditEntry?.sectionTitle,
+                  subsectionTitle: auditEntry?.subsectionTitle,
+                },
+              });
+              if (fixedStem !== stem) {
+                const maxFileLen = getVerbosityProfile(activeVerbosity).fileMaxLength;
+                fixedName = sanitizeSegment(`${fixedStem}${ext}`, { isFile: true, maxLength: maxFileLen, fallback: ent.name });
+              }
+            }
+
+            if (fixedName !== ent.name) {
+              const nextRel = joinRelativePath([relDir, fixedName]);
+              const nextAbs = toFsPath(resolvedOut, nextRel, useLongPaths);
+              const exists = await fs.access(nextAbs).then(() => true).catch(() => false);
+              if (!exists) {
+                if (!dryRun) await moveFileSafe(childAbs, nextAbs);
+                renameOps.push({ oldRel: childRel, newRel: nextRel });
+                summary.renamed += 1;
+                summary.details.push(`Renamed file: ${childRel} -> ${nextRel}`);
               }
             }
           }
         }
       };
-      await renameDirRecursive(courseAbs, courseFolder);
+      await renameDirRecursive(courseAbs, courseFolder, 0);
 
-      // Update manifest & audit entries for any renamed paths.
+      // Reformat top-level course folder & its course index when audit metadata + naming are present.
+      if (naming && audit) {
+        const desiredCourseFolder = resolveCourseFolderName(
+          audit.courseName,
+          audit.courseShortName,
+          naming,
+          cleanup,
+          courseFolder,
+          audit.courseId,
+        );
+        if (desiredCourseFolder !== courseFolder) {
+          const nextCourseAbs = toFsPath(resolvedOut, desiredCourseFolder, useLongPaths);
+          const exists = await fs.access(nextCourseAbs).then(() => true).catch(() => false);
+          if (!exists) {
+            if (!dryRun) {
+              await moveFileSafe(courseAbs, nextCourseAbs);
+              const topFiles = await fs.readdir(nextCourseAbs).catch(() => [] as string[]);
+              const oldCourseIdx = topFiles.find((fn) => fn.endsWith(' Index.md'));
+              const newCourseIdx = indexFileName(desiredCourseFolder, activeVerbosity);
+              if (oldCourseIdx && oldCourseIdx !== newCourseIdx) {
+                await moveFileSafe(
+                  toFsPath(resolvedOut, joinRelativePath([desiredCourseFolder, oldCourseIdx]), useLongPaths),
+                  toFsPath(resolvedOut, joinRelativePath([desiredCourseFolder, newCourseIdx]), useLongPaths),
+                );
+                renameOps.push({
+                  oldRel: joinRelativePath([courseFolder, oldCourseIdx]),
+                  newRel: joinRelativePath([desiredCourseFolder, newCourseIdx]),
+                });
+              }
+              audit.courseFolder = desiredCourseFolder;
+              auditDirty = true;
+            }
+            renameOps.push({ oldRel: courseFolder, newRel: desiredCourseFolder });
+            summary.renamed += 1;
+            summary.details.push(`Renamed course folder: ${courseFolder} -> ${desiredCourseFolder}`);
+            if (!dryRun) {
+              courseFolder = desiredCourseFolder;
+              courseAbs = path.resolve(resolvedOut, courseFolder);
+            }
+          }
+        }
+      }
+
+      // Update manifest & audit entries for any renamed paths and sync formatSignature so next re-sync does 0 work.
       if (renameOps.length > 0 && !dryRun) {
         const remapPath = (rel: string): string => {
           let cur = rel;
@@ -399,12 +604,18 @@ export async function cleanExistingArchive(
           }
         }
         if (audit) {
-          const prefix = `${courseFolder}/`;
+          const oldPrefix = `${initialCourseFolder}/`;
+          const newPrefix = `${courseFolder}/`;
           for (const item of Object.values(audit.items)) {
-            const fullRel = joinRelativePath([courseFolder, item.localPath]);
+            const fullRel = joinRelativePath([initialCourseFolder, item.localPath]);
             const nextFull = remapPath(fullRel);
             if (nextFull !== fullRel) {
-              item.localPath = nextFull.startsWith(prefix) ? nextFull.slice(prefix.length) : nextFull;
+              const stripped = nextFull.startsWith(newPrefix)
+                ? nextFull.slice(newPrefix.length)
+                : nextFull.startsWith(oldPrefix)
+                  ? nextFull.slice(oldPrefix.length)
+                  : nextFull;
+              item.localPath = stripped;
               auditDirty = true;
             }
             if (item.duplicateOf) {
@@ -415,6 +626,18 @@ export async function cleanExistingArchive(
               }
             }
           }
+        }
+      }
+      if (naming && audit && !dryRun) {
+        const nextSig = computeFormatSignature(naming, audit.linkFormat ?? 'url', cleanup);
+        if (audit.formatSignature !== nextSig) {
+          audit.naming = naming;
+          audit.formatSignature = nextSig;
+          auditDirty = true;
+        }
+        if (manifest.formatSignature !== nextSig) {
+          manifest.formatSignature = nextSig;
+          manifestDirty = true;
         }
       }
     }
@@ -431,30 +654,119 @@ export async function cleanExistingArchive(
     }
 
     if (renameOps.length > 0 && !dryRun) {
-      // Rewrite both direct cross-folder links and intra-folder links whose parent directory also renamed.
-      const dirRenames = renameOps.filter((op) => !op.oldRel.endsWith(' Index.md'));
+      // Rewrite both direct cross-folder links and intra-folder links whose ancestor directories also renamed
+      // (e.g. course folder + section folder + file inside all renamed in one pass).
+      const remapDirChain = (dirPath: string): string => {
+        let cur = dirPath;
+        for (const op of renameOps) {
+          if (op.oldRel.endsWith(' Index.md')) continue;
+          if (cur === op.oldRel) {
+            cur = op.newRel;
+          } else if (cur.startsWith(`${op.oldRel}/`)) {
+            cur = `${op.newRel}${cur.slice(op.oldRel.length)}`;
+          }
+        }
+        return cur;
+      };
       const expandedOps = [...renameOps];
       for (const op of renameOps) {
         const oldDir = path.posix.dirname(op.oldRel);
         const newDir = path.posix.dirname(op.newRel);
-        if (oldDir !== newDir) continue;
-        for (const dirOp of dirRenames) {
-          if (oldDir === dirOp.oldRel || oldDir.startsWith(`${dirOp.oldRel}/`)) {
-            const shiftedDir = `${dirOp.newRel}${oldDir.slice(dirOp.oldRel.length)}`;
-            expandedOps.push({
-              oldRel: joinRelativePath([shiftedDir, path.posix.basename(op.oldRel)]),
-              newRel: joinRelativePath([shiftedDir, path.posix.basename(op.newRel)]),
-            });
-          }
+        const shiftedOldDir = remapDirChain(oldDir);
+        const shiftedNewDir = remapDirChain(newDir);
+        if (shiftedOldDir !== oldDir || shiftedNewDir !== newDir) {
+          expandedOps.push({
+            oldRel: joinRelativePath([shiftedOldDir === '.' ? '' : shiftedOldDir, path.posix.basename(op.oldRel)]),
+            newRel: joinRelativePath([shiftedNewDir === '.' ? '' : shiftedNewDir, path.posix.basename(op.newRel)]),
+          });
         }
       }
       await rewriteIndexLinks(resolvedOut, indexRels, expandedOps, useLongPaths, dryRun);
     }
 
+    // 1.5. Offline re-render of Markdown files directly from `.audits/raw-html/course-<id>/` (0 Moodle requests).
+    const rerenderedPaths = new Set<string>();
+    if (options.rerenderFromRawHtml !== false) {
+      let resolvedCourseId = audit?.courseId;
+      if (!resolvedCourseId) {
+        const prefix = `${courseFolder}/`;
+        for (const entry of Object.values(manifest.entries)) {
+          if (entry.relativePath.startsWith(prefix) && entry.courseId) {
+            resolvedCourseId = entry.courseId;
+            break;
+          }
+        }
+      }
+      if (resolvedCourseId) {
+        const baseUrl = manifest.baseUrl || 'https://moodle.local';
+        const replayScan = await scanCourseFromRawHtml(
+          resolvedOut,
+          {
+            id: resolvedCourseId,
+            fullname: audit?.courseName || courseFolder,
+            shortname: audit?.courseShortName,
+            viewUrl: `${baseUrl.replace(/\/+$/, '')}/course/view.php?id=${resolvedCourseId}`,
+          },
+          baseUrl,
+          {
+            naming: naming ?? audit?.naming,
+            cleanup,
+            linkFormat: audit?.linkFormat ?? 'url',
+          },
+        ).catch(() => null);
+
+        if (replayScan) {
+          const fileByRel = new Map(files.map((f) => [f.relPath, f]));
+          for (const item of replayScan.items) {
+            if ((item.kind !== 'markdown' && item.kind !== 'html') || !item.content) continue;
+            const manifestEntry = manifest.entries[item.key];
+            const candidateRel =
+              manifestEntry && manifestEntry.relativePath.startsWith(`${courseFolder}/`)
+                ? manifestEntry.relativePath
+                : joinRelativePath([courseFolder, item.relativePath]);
+            const targetFile = fileByRel.get(candidateRel);
+            if (!targetFile) continue;
+
+            const freshContent = item.kind === 'markdown' ? applyMarkdownCleanup(item.content, cleanup) : item.content;
+            let currentRaw: string;
+            try {
+              currentRaw = await fs.readFile(targetFile.absPath, 'utf8');
+            } catch {
+              continue;
+            }
+            rerenderedPaths.add(targetFile.relPath);
+            if (freshContent !== currentRaw) {
+              summary.markdownRerendered += 1;
+              summary.details.push(`Re-rendered from raw HTML: ${targetFile.relPath}`);
+              if (!dryRun) {
+                await fs.writeFile(targetFile.absPath, freshContent, 'utf8');
+                const newBytes = Buffer.byteLength(freshContent, 'utf8');
+                targetFile.size = newBytes;
+                if (manifestEntry) {
+                  manifestEntry.sizeBytes = newBytes;
+                  if (item.contentHash) manifestEntry.contentHash = item.contentHash;
+                  if (item.moodleDate && !manifestEntry.moodleDate) manifestEntry.moodleDate = item.moodleDate;
+                  manifestDirty = true;
+                }
+                if (audit?.items[item.key]) {
+                  audit.items[item.key]!.sizeBytes = newBytes;
+                  if (item.contentHash) audit.items[item.key]!.contentHash = item.contentHash;
+                  if (item.moodleDate && !audit.items[item.key]!.moodleDate) {
+                    audit.items[item.key]!.moodleDate = item.moodleDate;
+                  }
+                  auditDirty = true;
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
     // 2. Markdown body / heading / glued-prefix text cleanup on existing .md files.
     if (cleanup.cleanMarkdownBody || cleanup.cleanHeadingUnderscores || cleanup.cleanGluedPrefixes) {
       for (const f of files) {
-        if (!f.name.toLowerCase().endsWith('.md')) continue;
+        if (!f.name.toLowerCase().endsWith('.md') || rerenderedPaths.has(f.relPath)) continue;
         let raw: string;
         try {
           raw = await fs.readFile(f.absPath, 'utf8');
@@ -693,28 +1005,45 @@ export async function purgeArchivedCourses(
   for (const folder of targetFolders) {
     const abs = path.resolve(resolvedOut, folder);
     if (!isPathInside(resolvedOut, abs) || abs === resolvedOut) continue;
-    await fs.rm(abs, { recursive: true, force: true });
+    await fs.rm(toLongFsPath(abs), { recursive: true, force: true });
     summary.coursesRemoved.push(folder);
   }
 
   const purgingAll = !options.courseFolders || options.courseFolders.length === 0;
   if (purgingAll) {
-    const manifestAbs = path.join(resolvedOut, MANIFEST_FILENAME);
+    const manifestAbs = getManifestPath(resolvedOut);
     if (await fs.access(manifestAbs).then(() => true).catch(() => false)) {
       await fs.rm(manifestAbs, { force: true });
       summary.removedManifest = true;
     }
-    const rootIdxAbs = path.join(resolvedOut, ROOT_INDEX_FILENAME);
+    const legacyManifestAbs = toLongFsPath(path.join(resolvedOut, MANIFEST_FILENAME));
+    if (await fs.access(legacyManifestAbs).then(() => true).catch(() => false)) {
+      await fs.rm(legacyManifestAbs, { force: true });
+      summary.removedManifest = true;
+    }
+    // Remove per-course audits & raw HTML snapshots inside .audits/, while preserving site-cache/requests/settings.
+    const auditsCoursesDir = toLongFsPath(path.join(resolvedOut, AUDITS_DIRNAME, 'courses'));
+    await fs.rm(auditsCoursesDir, { recursive: true, force: true }).catch(() => undefined);
+    const auditsRawDir = toLongFsPath(path.join(resolvedOut, AUDITS_DIRNAME, 'raw-html'));
+    await fs.rm(auditsRawDir, { recursive: true, force: true }).catch(() => undefined);
+
+    const rootIdxAbs = toLongFsPath(path.join(resolvedOut, ROOT_INDEX_FILENAME));
     if (await fs.access(rootIdxAbs).then(() => true).catch(() => false)) {
       await fs.rm(rootIdxAbs, { force: true });
       summary.removedRootIndex = true;
     }
   }
 
-  for (const keep of PRESERVED_OPTIMIZATION_FILES) {
-    const keepAbs = path.join(resolvedOut, keep);
-    if (await fs.access(keepAbs).then(() => true).catch(() => false)) {
-      summary.preservedFiles.push(keep);
+  const preservedChecks: Array<{ label: string; primary: string; legacy: string }> = [
+    { label: SITE_CACHE_FILENAME, primary: getSiteCachePath(resolvedOut), legacy: toLongFsPath(path.join(resolvedOut, SITE_CACHE_FILENAME)) },
+    { label: REQUEST_HISTORY_FILENAME, primary: getRequestHistoryPath(resolvedOut), legacy: toLongFsPath(path.join(resolvedOut, REQUEST_HISTORY_FILENAME)) },
+    { label: SETTINGS_FILENAME, primary: getSettingsPath(resolvedOut), legacy: toLongFsPath(path.join(resolvedOut, SETTINGS_FILENAME)) },
+  ];
+  for (const keep of preservedChecks) {
+    const hasPrimary = await fs.access(keep.primary).then(() => true).catch(() => false);
+    const hasLegacy = !hasPrimary && (await fs.access(keep.legacy).then(() => true).catch(() => false));
+    if (hasPrimary || hasLegacy) {
+      summary.preservedFiles.push(keep.label);
     }
   }
 

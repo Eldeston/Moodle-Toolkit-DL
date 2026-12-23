@@ -22,8 +22,16 @@ import {
   loadSavedPreferences,
   savePreferences,
 } from './manifest.js';
-import { DEFAULT_CLEANUP_SETTINGS, DEFAULT_CONTENT_FILTERS, DEFAULT_NAMING_SETTINGS } from './naming.js';
+import { DEFAULT_CLEANUP_SETTINGS, DEFAULT_CONTENT_FILTERS, DEFAULT_NAMING_SETTINGS, resolveVerbosity } from './naming.js';
 import { formatBytes } from './paths.js';
+import {
+  deleteProfile,
+  detectFlatArchive,
+  loadProfilesRegistry,
+  migrateFlatCoursesToSiteFolder,
+  resolveEffectiveSettingsDir,
+  upsertProfile,
+} from './profiles.js';
 import { scanCourse } from './scanner.js';
 import { startGuiServer } from './server.js';
 import { DEFAULT_ZIP_NAME_TEMPLATE, createCleanZipFile, formatZipFilename } from './zip.js';
@@ -31,6 +39,9 @@ import type { CleanupSettings, ContentFilters, CourseScanResult, CourseSummary, 
 
 interface ParsedArgs {
   command: string;
+  subcommand?: string;
+  profileId?: string;
+  profileLabel?: string;
   url: string;
   outDir: string;
   cookiesPath?: string;
@@ -78,9 +89,12 @@ Commands:
   cleanup     Apply configured cleanup rules to existing local files in --out (100% offline, 0 requests)
   purge       Delete pulled course folders & manifest in --out (keeps site probe cache, request history & settings)
   zip         Package archived courses in --out as a clean .zip (no audit/tool metadata, offline)
+  profiles    Manage multi-Moodle site profiles (list | add | remove | migrate)
   gui         Launch the local web dashboard GUI (binds strictly to 127.0.0.1)
 
 Options:
+  --profile <id>          Use a saved multi-Moodle site profile from .moodle-archiver-profiles.json
+  --label <name>          Display label when adding/migrating a site profile
   --url <url>             Moodle base URL (required unless MOODLE_URL is set in .env)
   --out <dir>             Output folder (default: ./courses)
   --cookies <file>        Path to Netscape Cookies.txt file
@@ -94,6 +108,8 @@ Options:
   --link-format <fmt>     url | html (default: url)
   --html-snapshots        Also save standalone .html snapshots alongside .md pages/books
   --name-source <mode>    site | original (default: site)
+  --verbosity <level>     Naming compactness: full | balanced | compact | minimal (default: full)
+  --shorten-weeks         Opt-in: shorten "Week XX" / "Week X & Week Y" to "WXX" / "WXX & WYY" (default: off)
   --index-folders         Prefix sections, subsections, and activity folders (default: on)
   --no-index-folders      Disable folder indexing prefixes
   --index-files           Prefix individual files with Moodle order (e.g. "01 Slides.pdf")
@@ -169,6 +185,9 @@ function parseArgs(argv: string[]): ParsedArgs {
   if (rest[0] && !rest[0].startsWith('-')) {
     args.command = rest.shift()!.toLowerCase();
   }
+  if (args.command === 'profiles' && rest[0] && !rest[0].startsWith('-')) {
+    args.subcommand = rest.shift()!.toLowerCase();
+  }
 
   for (let i = 0; i < rest.length; i += 1) {
     const token = rest[i]!;
@@ -179,6 +198,12 @@ function parseArgs(argv: string[]): ParsedArgs {
       case '--help':
         args.command = 'help';
         return args;
+      case '--profile':
+        args.profileId = next().trim() || undefined;
+        break;
+      case '--label':
+        args.profileLabel = next().trim() || undefined;
+        break;
       case '--url':
         args.url = next();
         break;
@@ -228,6 +253,12 @@ function parseArgs(argv: string[]): ParsedArgs {
         break;
       case '--name-source':
         args.naming.fileNameSource = next().toLowerCase() === 'original' ? 'original' : 'site';
+        break;
+      case '--verbosity':
+        args.naming.verbosity = resolveVerbosity(next().toLowerCase());
+        break;
+      case '--shorten-weeks':
+        args.naming.shortenWeekLabels = true;
         break;
       case '--index-folders':
         args.naming.indexFolders = true;
@@ -513,19 +544,141 @@ async function main(): Promise<void> {
   const rawArgv = process.argv.slice(2);
   const envFlagIdx = rawArgv.indexOf('--env-file');
   const explicitEnvPath = envFlagIdx >= 0 ? rawArgv[envFlagIdx + 1] : undefined;
-  await loadEnvFile(explicitEnvPath);
+  const profileFlagIdx = rawArgv.indexOf('--profile');
+  const explicitProfileId = profileFlagIdx >= 0 ? rawArgv[profileFlagIdx + 1] : undefined;
+
+  const isProfilesCmd = (rawArgv[0] ?? '').toLowerCase() === 'profiles';
+  const activeProfile = explicitProfileId
+    ? (await loadProfilesRegistry(process.cwd())).profiles.find((p) => p.id === explicitProfileId)
+    : undefined;
+  if (explicitProfileId && !activeProfile && !isProfilesCmd) {
+    throw new Error(`Unknown site profile "${explicitProfileId}". Run "profiles list" to see available profiles.`);
+  }
+  await loadEnvFile(explicitEnvPath ?? activeProfile?.envFile);
 
   const args = parseArgs(rawArgv);
+  if (activeProfile) {
+    if (!args.explicitFlags.has('--url') && activeProfile.baseUrl) args.url = activeProfile.baseUrl;
+    if (!args.explicitFlags.has('--out') && activeProfile.outDir) args.outDir = activeProfile.outDir;
+    if (!args.explicitFlags.has('--cookies') && activeProfile.cookiesFile) {
+      args.cookiesPath = path.resolve(activeProfile.cookiesFile);
+    }
+  }
+  const effectiveSettingsDir = resolveEffectiveSettingsDir(process.cwd(), activeProfile, args.outDir);
 
   if (args.command === 'help') {
     printHelp();
     return;
   }
 
+  if (args.command === 'profiles') {
+    const sub = args.subcommand ?? 'list';
+    const rootDir = process.cwd();
+    const defaultCoursesDir = path.resolve(rootDir, 'courses');
+    if (sub === 'list') {
+      const reg = await loadProfilesRegistry(rootDir);
+      const flat = await detectFlatArchive(defaultCoursesDir);
+      if (reg.profiles.length === 0) {
+        console.log('No multi-Moodle site profiles configured yet (using default flat ./courses mode).');
+      } else {
+        console.log(`Configured Moodle site profiles (${reg.profiles.length}):`);
+        for (const p of reg.profiles) {
+          const active = reg.activeProfileId === p.id ? ' [active]' : '';
+          const mode = p.useSharedSettings ? 'shared toolset' : 'site-override toolset';
+          console.log(`  - ${p.id}${active}: ${p.label} | ${p.baseUrl} -> ${p.outDir} (${mode})`);
+        }
+      }
+      if (flat.isFlat) {
+        console.log(
+          `\nDetected legacy flat courses directly inside ${defaultCoursesDir} (${flat.courseFolders.length} course(s)). Run "profiles migrate" to move them into a dedicated site subfolder (0 requests).`,
+        );
+      }
+      return;
+    }
+    if (sub === 'migrate') {
+      const targetCourses = args.explicitFlags.has('--out') ? args.outDir : defaultCoursesDir;
+      const res = await migrateFlatCoursesToSiteFolder(targetCourses, {
+        siteSlug: args.profileId,
+        label: args.profileLabel,
+        fallbackBaseUrl: args.url,
+        rootSettingsDir: rootDir,
+        profilesRootDir: rootDir,
+        envFile: args.envFile,
+        cookiesFile: args.cookiesPath,
+      });
+      if (!res.migrated) {
+        console.log(`No flat courses found directly in ${targetCourses}. Nothing to migrate.`);
+        return;
+      }
+      console.log(
+        `Migrated ${res.movedItems.length} item(s) into ${res.targetOutDir} (0 Moodle requests)${res.promotedSharedSettings ? ' and promoted shared toolset settings' : ''}.`,
+      );
+      if (res.profile) {
+        console.log(`Registered site profile "${res.profile.id}" (${res.profile.baseUrl}).`);
+      }
+      return;
+    }
+    if (sub === 'add') {
+      if (!args.url.trim()) {
+        throw new Error('Provide --url https://moodle.example.edu when adding a site profile.');
+      }
+      const flat = await detectFlatArchive(defaultCoursesDir);
+      if (flat.isFlat) {
+        const mig = await migrateFlatCoursesToSiteFolder(defaultCoursesDir, {
+          fallbackBaseUrl: flat.baseUrl,
+          rootSettingsDir: rootDir,
+          profilesRootDir: rootDir,
+        });
+        if (mig.migrated) {
+          console.log(
+            `Auto-migrated existing flat courses into ${mig.targetOutDir} (${mig.movedItems.length} item(s), 0 requests).`,
+          );
+        }
+      }
+      const { profile } = await upsertProfile(
+        rootDir,
+        {
+          id: args.profileId,
+          label: args.profileLabel,
+          baseUrl: args.url,
+          outDir: args.explicitFlags.has('--out') ? args.outDir : undefined,
+          envFile: args.envFile,
+          cookiesFile: args.cookiesPath,
+          useSharedSettings: true,
+          setActive: true,
+        },
+        defaultCoursesDir,
+      );
+      console.log(`Saved site profile "${profile.id}" (${profile.label}): ${profile.baseUrl} -> ${profile.outDir}`);
+      return;
+    }
+    if (sub === 'remove' || sub === 'delete') {
+      const targetId = args.profileId;
+      if (!targetId) throw new Error('Specify --profile <id> to remove.');
+      await deleteProfile(rootDir, targetId);
+      console.log(`Removed site profile "${targetId}" from registry (local files untouched).`);
+      return;
+    }
+    throw new Error(`Unknown profiles subcommand: ${sub} (use list, add, remove, or migrate).`);
+  }
+
   if (args.command === 'cleanup') {
-    const saved = await loadSavedPreferences(args.outDir);
+    const saved = (await loadSavedPreferences(effectiveSettingsDir)) ?? (await loadSavedPreferences(args.outDir));
     if (saved) {
       const f = args.explicitFlags;
+      if (!f.has('--name-source')) args.naming.fileNameSource = saved.naming.fileNameSource;
+      if (!f.has('--verbosity')) args.naming.verbosity = saved.naming.verbosity;
+      if (!f.has('--shorten-weeks')) args.naming.shortenWeekLabels = saved.naming.shortenWeekLabels;
+      if (!f.has('--index-folders') && !f.has('--no-index-folders')) args.naming.indexFolders = saved.naming.indexFolders;
+      if (!f.has('--index-files')) args.naming.indexFiles = saved.naming.indexFiles;
+      if (!f.has('--pad')) args.naming.indexPadWidth = saved.naming.indexPadWidth;
+      if (!f.has('--prefix-course')) args.naming.prefixWithCourse = saved.naming.prefixWithCourse;
+      if (!f.has('--course-label') && !f.has('--custom-course')) args.naming.courseLabelMode = saved.naming.courseLabelMode;
+      if (!f.has('--custom-course')) args.naming.customCourseLabel = saved.naming.customCourseLabel;
+      if (!f.has('--separator')) args.naming.separator = saved.naming.separator;
+      if (!f.has('--template')) args.naming.customTemplate = saved.naming.customTemplate;
+      if (saved.naming.folderTemplate !== undefined) args.naming.folderTemplate = saved.naming.folderTemplate;
+      if (saved.naming.courseAliases) args.naming.courseAliases = { ...saved.naming.courseAliases };
       if (!f.has('--clean-names')) args.naming.cleanHumanNoise = saved.naming.cleanHumanNoise;
       if (!f.has('--mark-duplicates') && !f.has('--no-mark-duplicates')) args.cleanup.markDuplicates = saved.cleanup.markDuplicates;
       if (!f.has('--clean-markdown') && !f.has('--no-clean-markdown')) args.cleanup.cleanMarkdownBody = saved.cleanup.cleanMarkdownBody;
@@ -557,7 +710,7 @@ async function main(): Promise<void> {
       }
     }
     console.log(
-      `\nDone (${res.dryRun ? 'preview only' : 'applied'}): ${res.coursesScanned} course(s), ${res.markdownCleaned} Markdown cleaned, ${res.renamed} renamed, ${res.deduplicated} deduplicated (${formatBytes(res.bytesSaved)} saved), ${res.duplicateGroups.length} duplicate group(s).`,
+      `\nDone (${res.dryRun ? 'preview only' : 'applied'}): ${res.coursesScanned} course(s), ${res.markdownRerendered} re-rendered from raw HTML, ${res.markdownCleaned} Markdown cleaned, ${res.renamed} renamed, ${res.deduplicated} deduplicated (${formatBytes(res.bytesSaved)} saved), ${res.duplicateGroups.length} duplicate group(s).`,
     );
     console.log(
       `Tip: Open "${args.outDir}" as an Obsidian vault (highly recommended) for easy navigation across <Folder> Index.md files and Graph View.`,
@@ -649,6 +802,7 @@ async function main(): Promise<void> {
       port: args.port,
       defaultUrl: args.url,
       outDir: args.outDir,
+      profileId: args.profileId,
       logger,
       logFiles: args.logFiles,
       logLevel: args.logLevel,
@@ -704,6 +858,8 @@ async function main(): Promise<void> {
     if (saved) {
       const f = args.explicitFlags;
       if (!f.has('--name-source')) args.naming.fileNameSource = saved.naming.fileNameSource;
+      if (!f.has('--verbosity')) args.naming.verbosity = saved.naming.verbosity;
+      if (!f.has('--shorten-weeks')) args.naming.shortenWeekLabels = saved.naming.shortenWeekLabels;
       if (!f.has('--index-folders') && !f.has('--no-index-folders')) args.naming.indexFolders = saved.naming.indexFolders;
       if (!f.has('--index-files')) args.naming.indexFiles = saved.naming.indexFiles;
       if (!f.has('--pad')) args.naming.indexPadWidth = saved.naming.indexPadWidth;
@@ -712,6 +868,8 @@ async function main(): Promise<void> {
       if (!f.has('--custom-course')) args.naming.customCourseLabel = saved.naming.customCourseLabel;
       if (!f.has('--separator')) args.naming.separator = saved.naming.separator;
       if (!f.has('--template')) args.naming.customTemplate = saved.naming.customTemplate;
+      if (saved.naming.folderTemplate !== undefined) args.naming.folderTemplate = saved.naming.folderTemplate;
+      if (saved.naming.courseAliases) args.naming.courseAliases = { ...saved.naming.courseAliases };
       if (!f.has('--clean-names')) args.naming.cleanHumanNoise = saved.naming.cleanHumanNoise;
       if (!f.has('--mark-duplicates') && !f.has('--no-mark-duplicates')) args.cleanup.markDuplicates = saved.cleanup.markDuplicates;
       if (!f.has('--clean-markdown') && !f.has('--no-clean-markdown')) args.cleanup.cleanMarkdownBody = saved.cleanup.cleanMarkdownBody;
