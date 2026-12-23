@@ -231,8 +231,9 @@ export function cleanMarkdownBodyText(markdown: string): string {
   }
 
   // Second pass (outside fenced code blocks):
-  //  1. Tighten blank lines between consecutive simple list items ("- " or "1. ").
-  //  2. Detect & fence Word-pasted double-spaced unfenced code blocks (3+ code-like lines).
+  //  1. Self-heal bare ``` fences that mistakenly wrap a pure GFM Markdown table.
+  //  2. Tighten blank lines between consecutive simple list items ("- " or "1. ").
+  //  3. Detect & fence Word-pasted double-spaced unfenced code blocks (3+ code-like lines).
   const out: string[] = [];
   fenceChar = null;
   fenceLen = 0;
@@ -251,6 +252,29 @@ export function cleanMarkdownBodyText(markdown: string): string {
       continue;
     }
     if (fenceMatch?.[1]) {
+      // If this is a bare ``` fence containing strictly a GFM Markdown table, unwrap it.
+      if (/^ {0,3}`{3,}\s*$/.test(line)) {
+        let closeIdx = -1;
+        for (let k = i + 1; k < normalized.length; k += 1) {
+          if (/^ {0,3}`{3,}\s*$/.test(normalized[k]!)) {
+            closeIdx = k;
+            break;
+          }
+        }
+        if (closeIdx !== -1) {
+          const inner = normalized.slice(i + 1, closeIdx).filter((ln) => ln.trim().length > 0);
+          if (
+            inner.length >= 2 &&
+            /^\|.+\|\s*$/.test(inner[0]!) &&
+            /^\|\s*:?-{3,}:?(?:\s*\|\s*:?-{3,}:?)*\s*\|?\s*$/.test(inner[1]!) &&
+            inner.every((ln) => /^\|.+\|\s*$/.test(ln))
+          ) {
+            out.push(...normalized.slice(i + 1, closeIdx));
+            i = closeIdx + 1;
+            continue;
+          }
+        }
+      }
       fenceChar = fenceMatch[1][0] as '`' | '~';
       fenceLen = fenceMatch[1].length;
       out.push(line);
