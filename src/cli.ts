@@ -1052,6 +1052,8 @@ async function main(): Promise<void> {
           bulkZip: !isDryRun && args.useCourseZip,
           courseZipsUsed: summary.courseZipsUsed ?? 0,
           folderZipsUsed: summary.folderZipsUsed ?? 0,
+          zipExtracted: summary.zipExtracted ?? 0,
+          zipMissed: summary.zipMissed ?? 0,
           downloaded: summary.downloaded,
           skipped: summary.skipped,
         },

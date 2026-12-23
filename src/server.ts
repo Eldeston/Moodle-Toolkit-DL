@@ -1362,6 +1362,8 @@ export async function startGuiServer(options: GuiServerOptions = {}): Promise<{
               bulkZip: body.useCourseZip !== false,
               courseZipsUsed: summary.courseZipsUsed ?? 0,
               folderZipsUsed: summary.folderZipsUsed ?? 0,
+              zipExtracted: summary.zipExtracted ?? 0,
+              zipMissed: summary.zipMissed ?? 0,
               downloaded: summary.downloaded,
               skipped: summary.skipped,
             },

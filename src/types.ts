@@ -294,6 +294,10 @@ export interface SyncSummary {
   courseZipsUsed?: number;
   /** Number of Folder Bulk-ZIP downloads (download_folder.php) used in this sync. */
   folderZipsUsed?: number;
+  /** Number of files extracted directly from Course/Folder Bulk ZIPs (0 individual file GETs). */
+  zipExtracted?: number;
+  /** Number of files that fell back to individual HTTP GET despite a Course/Folder ZIP being loaded. */
+  zipMissed?: number;
   /** Exact HTTP request delta issued during this sync run (excluding prior session requests). */
   requestsUsed?: { get: number; post: number; total: number };
   errors: Array<{ key: string; title: string; url?: string; error: string }>;

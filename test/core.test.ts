@@ -94,6 +94,7 @@ import {
   toFsPath,
   toLongFsPath,
   trimAtWordBoundary,
+  upsertProfile,
   validateCustomTemplate,
   withMoodleSourceLink,
   writeObsidianIndexes,
@@ -3531,6 +3532,8 @@ test('moodle bulk course ZIP: detects downloadcontent.php and extracts page/fold
   await fs.mkdir(path.join(zipStageDir, 'Course_Bulk_.900', 'Page_Welcome_Guide_.4901', 'content'), { recursive: true });
   await fs.mkdir(path.join(zipStageDir, 'Course_Bulk_.900', 'Folder_Week_1_Materials_.4902', 'content'), { recursive: true });
   await fs.mkdir(path.join(zipStageDir, 'Course_Bulk_.900', 'File_Syllabus_.4903', 'content'), { recursive: true });
+  await fs.mkdir(path.join(zipStageDir, 'Course_Bulk_.900', 'File_Lesson_1_-_Responsive_Web_D_.4904', 'content'), { recursive: true });
+  await fs.mkdir(path.join(zipStageDir, 'Course_Bulk_.900', 'URL_External_Docs_.4905'), { recursive: true });
   await fs.writeFile(path.join(zipStageDir, 'Course_Bulk_.900', 'index.html'), '<html><body><h1>Bulk ZIP Course</h1></body></html>', 'utf8');
   await fs.writeFile(
     path.join(zipStageDir, 'Course_Bulk_.900', 'Page_Welcome_Guide_.4901', 'content', 'index.html'),
@@ -3540,14 +3543,24 @@ test('moodle bulk course ZIP: detects downloadcontent.php and extracts page/fold
   await fs.writeFile(path.join(zipStageDir, 'Course_Bulk_.900', 'Folder_Week_1_Materials_.4902', 'content', 'Slides.pdf'), '%PDF-1.4 slides', 'utf8');
   await fs.writeFile(path.join(zipStageDir, 'Course_Bulk_.900', 'Folder_Week_1_Materials_.4902', 'content', 'Notes.txt'), 'Week 1 notes', 'utf8');
   await fs.writeFile(path.join(zipStageDir, 'Course_Bulk_.900', 'File_Syllabus_.4903', 'content', 'Syllabus.pdf'), '%PDF-1.4 syllabus', 'utf8');
+  await fs.writeFile(
+    path.join(zipStageDir, 'Course_Bulk_.900', 'File_Lesson_1_-_Responsive_Web_D_.4904', 'content', 'Lesson 1 - Responsive Web Design Key Principles.pdf'),
+    '%PDF-1.4 rwd-long-title',
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(zipStageDir, 'Course_Bulk_.900', 'URL_External_Docs_.4905', 'index.html'),
+    '<html><body><a href="https://developer.mozilla.org/en-US/">MDN Docs</a></body></html>',
+    'utf8',
+  );
   await createCleanZipFile(zipStageDir, zipPath);
   const zipBuf = await fs.readFile(zipPath);
 
   // Verify pure-Node ZIP reader & Moodle course-ZIP parser directly.
   const parsedZip = parseMoodleCourseZip(parseZipBuffer(zipBuf));
   assert.equal(parsedZip.courseTitle, 'Bulk ZIP Course');
-  assert.equal(parsedZip.byCmid.size, 3);
-  assert.equal(parsedZip.totalFiles, 3);
+  assert.equal(parsedZip.byCmid.size, 5);
+  assert.equal(parsedZip.totalFiles, 4);
 
   let downloadZipHits = 0;
   let individualActivityHits = 0;
@@ -3572,6 +3585,12 @@ test('moodle bulk course ZIP: detects downloadcontent.php and extracts page/fold
               </li>
               <li class="activity modtype_resource" data-id="903">
                 <a class="aalink" href="/mod/resource/view.php?id=903"><span class="instancename">Syllabus</span></a>
+              </li>
+              <li class="activity modtype_resource" data-id="904">
+                <a class="aalink" href="/mod/resource/view.php?id=904"><span class="instancename">Lesson 1 - Responsive Web Design Key Principles</span></a>
+              </li>
+              <li class="activity modtype_url" data-id="905">
+                <a class="aalink" href="/mod/url/view.php?id=905"><span class="instancename">External Docs</span></a>
               </li>
             </ul>
           </li>
@@ -3628,6 +3647,23 @@ test('moodle bulk course ZIP: detects downloadcontent.php and extracts page/fold
     assert.equal(slides, '%PDF-1.4 slides');
     const syllabus = await fs.readFile(path.join(outDir, 'Bulk ZIP Course', '01 Week 1', 'Syllabus.pdf'), 'utf8');
     assert.equal(syllabus, '%PDF-1.4 syllabus');
+    const longTitlePdf = await fs.readFile(
+      path.join(outDir, 'Bulk ZIP Course', '01 Week 1', 'Lesson 1 - Responsive Web Design Key Principles.pdf'),
+      'utf8',
+    );
+    assert.equal(longTitlePdf, '%PDF-1.4 rwd-long-title');
+    const extLink = await fs.readFile(path.join(outDir, 'Bulk ZIP Course', '01 Week 1', 'External Docs.url'), 'utf8');
+    assert.match(extLink, /https:\/\/developer\.mozilla\.org\/en-US\//);
+    assert.equal(summary.zipExtracted, 4);
+    assert.equal(summary.zipMissed, 0);
+    await fs.access(path.join(getRawHtmlDir(outDir, 90), 'zip-inventory.json'));
+
+    // Also verify upsertProfile() updates in-place by normalized baseUrl instead of creating duplicate entries.
+    const profDir = path.join(tmpDir, 'prof-test');
+    await upsertProfile(profDir, { label: 'Site A', baseUrl: 'https://moodle-a.example.edu/' });
+    const afterEdit = await upsertProfile(profDir, { label: 'Site A Renamed', baseUrl: 'https://moodle-a.example.edu' });
+    assert.equal(afterEdit.registry.profiles.length, 1, 'Editing/saving same baseUrl must not create duplicate profile');
+    assert.equal(afterEdit.profile.label, 'Site A Renamed');
   } finally {
     await new Promise<void>((resolve) => mock.close(() => resolve()));
     await fs.rm(tmpDir, { recursive: true, force: true });

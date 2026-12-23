@@ -185,14 +185,20 @@ export async function upsertProfile(
     ? path.resolve(rootDir, input.outDir.trim())
     : path.resolve(coursesParent, sanitizeSegment(id, { fallback: 'site' }));
   const now = new Date().toISOString();
-  const existingIdx = registry.profiles.findIndex((p) => p.id === id);
+  let existingIdx = registry.profiles.findIndex((p) => p.id === id);
+  if (existingIdx === -1 && !input.id?.trim() && normalizedUrl) {
+    existingIdx = registry.profiles.findIndex(
+      (p) => p.baseUrl && normalizeBaseUrl(p.baseUrl).toLowerCase() === normalizedUrl.toLowerCase(),
+    );
+  }
   const existing = existingIdx >= 0 ? registry.profiles[existingIdx] : undefined;
+  const finalId = existing ? existing.id : id;
 
   const profile: SiteProfile = {
-    id,
-    label: input.label?.trim() || existing?.label || id,
+    id: finalId,
+    label: input.label?.trim() || existing?.label || finalId,
     baseUrl: normalizedUrl || existing?.baseUrl || '',
-    outDir: resolvedOut,
+    outDir: input.outDir?.trim() ? resolvedOut : existing?.outDir || resolvedOut,
     envFile: input.envFile !== undefined ? input.envFile.trim() || undefined : existing?.envFile,
     cookiesFile: input.cookiesFile !== undefined ? input.cookiesFile.trim() || undefined : existing?.cookiesFile,
     useSharedSettings: input.useSharedSettings ?? existing?.useSharedSettings ?? true,

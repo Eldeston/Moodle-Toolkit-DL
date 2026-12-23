@@ -13,6 +13,7 @@ import {
 } from './manifest.js';
 import {
   detectCourseDownloadContent,
+  extractUrlFromZipModule,
   findModuleInMoodleZip,
   parseMoodleCourseZip,
   parseZipBuffer,
@@ -1081,6 +1082,26 @@ export async function scanCourse(
       if (zipBuf) {
         try {
           courseZip = parseMoodleCourseZip(parseZipBuffer(zipBuf));
+          await saveRaw(
+            'zip-inventory.json',
+            JSON.stringify(
+              {
+                courseId: course.id,
+                modulesInZip: courseZip.byCmid.size,
+                filesInZip: courseZip.totalFiles,
+                modules: Array.from(courseZip.byCmid.values()).map((m) => ({
+                  id: m.cmid,
+                  type: m.folderType,
+                  title: m.title,
+                  files: m.files.map((f) => ({ relPath: f.relPath, sizeBytes: f.sizeBytes })),
+                  htmlPages: m.contentHtmlFiles.map((h) => h.relPath),
+                  hasIndexHtml: Boolean(m.indexHtml),
+                })),
+              },
+              null,
+              2,
+            ),
+          );
           client.logger.info('scan', 'course.zip-loaded', {
             courseId: course.id,
             modulesInZip: courseZip.byCmid.size,
@@ -1405,6 +1426,49 @@ export async function scanCourse(
       }
       skippedKnownModules += 1;
       continue;
+    }
+
+    if (zipMod && mod.module === 'url') {
+      const extUrl = extractUrlFromZipModule(zipMod, client.origin);
+      if (extUrl) {
+        knownExternalUrls.add(extUrl);
+        const link = buildLinkExport(mod.name, extUrl, linkFormat);
+        const fname = formatLayeredFileName(
+          {
+            courseName: resolvedCourse.fullname,
+            courseShortName: resolvedCourse.shortname,
+            sectionTitle: mod.sectionTitle,
+            subsectionTitle: mod.subsectionTitle,
+            orderIndex: mod.orderIndex,
+            siteTitle: mod.name,
+            ext: `.${link.ext}`,
+          },
+          naming,
+          cleanup,
+        );
+        items.push({
+          key: `course:${course.id}:url:${mod.id}`,
+          courseId: course.id,
+          courseName: resolvedCourse.fullname,
+          courseShortName: resolvedCourse.shortname,
+          orderIndex: mod.orderIndex,
+          sectionPath: mod.sectionPath,
+          sectionTitle: mod.sectionTitle,
+          subsectionTitle: mod.subsectionTitle,
+          moduleId: mod.id,
+          moduleType: 'url',
+          kind: 'link',
+          title: mod.name,
+          relativePath: joinRelativePath([...mod.sectionPath, fname]),
+          url: extUrl,
+          content: link.content,
+          contentHash: sha1(extUrl),
+          sizeBytes: Buffer.byteLength(link.content, 'utf8'),
+          moodleDate: mod.moodleDate,
+        });
+        skippedKnownModules += 1;
+        continue;
+      }
     }
 
     modulesToExpand.push(mod);

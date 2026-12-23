@@ -223,6 +223,8 @@ export interface SyncRunRequestRecord {
   bulkZip?: boolean;
   courseZipsUsed?: number;
   folderZipsUsed?: number;
+  zipExtracted?: number;
+  zipMissed?: number;
   downloaded?: number;
   skipped?: number;
 }

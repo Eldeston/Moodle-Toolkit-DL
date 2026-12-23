@@ -341,8 +341,14 @@ function normalizeMatchKey(s: string): string {
   return s.toLowerCase().replace(/[^a-z0-9]+/g, '');
 }
 
+function stripFileExt(name: string): string {
+  return name.replace(/(?:\.[a-z0-9]{1,6}){1,2}$/i, '');
+}
+
 /**
- * Locate a module inside a parsed Moodle course ZIP by `cmid`, `contextid`, or normalized activity title.
+ * Locate a module inside a parsed Moodle course ZIP by `cmid`, `contextid`,
+ * exact normalized title, 32-char truncated folder prefix (Moodle's SHORT_NAME_LENGTH),
+ * or untruncated inner filename stem.
  */
 export function findModuleInMoodleZip(
   zip: ParsedMoodleCourseZip | undefined,
@@ -358,21 +364,72 @@ export function findModuleInMoodleZip(
   }
   if (moduleTitle) {
     const titleKey = normalizeMatchKey(moduleTitle);
+    const allMods = Array.from(zip.byCmid.values());
+    const matchesType = (m: MoodleZipModuleContent): boolean => {
+      if (!expectedType) return true;
+      const exp = expectedType.toLowerCase();
+      const ft = m.folderType.toLowerCase();
+      return ft === exp || (exp === 'resource' && ft === 'file');
+    };
+    const pool = allMods.filter(matchesType);
+    const searchPool = pool.length > 0 ? pool : allMods;
+
     if (titleKey.length >= 3) {
-      const candidates = Array.from(zip.byCmid.values()).filter((m) => normalizeMatchKey(m.title) === titleKey);
-      if (candidates.length === 1) return candidates[0]!;
-      if (candidates.length > 1 && expectedType) {
-        const exp = expectedType.toLowerCase();
-        const typed = candidates.find(
-          (m) =>
-            m.folderType.toLowerCase() === exp ||
-            (exp === 'resource' && m.folderType.toLowerCase() === 'file'),
+      // 1. Exact normalized title match
+      const exact = searchPool.filter((m) => normalizeMatchKey(m.title) === titleKey);
+      if (exact.length === 1) return exact[0]!;
+
+      // 2. Untruncated single-file stem match (disambiguates long titles truncated by Moodle at 32 chars!)
+      const byFileStem = searchPool.filter((m) => {
+        if (m.files.length !== 1) return false;
+        const fKey = normalizeMatchKey(stripFileExt(m.files[0]!.filename));
+        return fKey === titleKey || (fKey.length >= 12 && titleKey.length >= 12 && (fKey.includes(titleKey) || titleKey.includes(fKey)));
+      });
+      if (byFileStem.length === 1) return byFileStem[0]!;
+
+      // 3. 32-char prefix match (Moodle's zipwriter::SHORT_NAME_LENGTH = 32 truncates folder names)
+      const byPrefix = searchPool.filter((m) => {
+        const mk = normalizeMatchKey(m.title);
+        if (mk.length < 14 || titleKey.length < 14) return false;
+        return titleKey.startsWith(mk) || mk.startsWith(titleKey);
+      });
+      if (byPrefix.length === 1) return byPrefix[0]!;
+      // If multiple share the 32-char prefix, narrow by inner filename similarity
+      if (byPrefix.length > 1) {
+        const narrowed = byPrefix.filter((m) =>
+          m.files.some((f) => {
+            const fk = normalizeMatchKey(stripFileExt(f.filename));
+            return fk === titleKey || fk.startsWith(titleKey) || titleKey.startsWith(fk);
+          }),
         );
-        if (typed) return typed;
+        if (narrowed.length === 1) return narrowed[0]!;
       }
     }
   }
   return null;
+}
+
+/**
+ * Extract the external HTTP(S) target URL from a Moodle `URL_<Title>_.<id>/index.html` ZIP entry.
+ */
+export function extractUrlFromZipModule(mod: MoodleZipModuleContent | null, moodleOrigin: string): string | null {
+  if (!mod?.indexHtml) return null;
+  const $ = cheerio.load(mod.indexHtml);
+  let externalUrl: string | null = null;
+  $('a[href]').each((_, el) => {
+    if (externalUrl) return;
+    const href = ($(el).attr('href') || '').trim();
+    if (!/^https?:\/\//i.test(href)) return;
+    try {
+      const parsed = new URL(href);
+      if (parsed.origin !== moodleOrigin) {
+        externalUrl = parsed.href;
+      }
+    } catch {
+      // Ignore malformed href.
+    }
+  });
+  return externalUrl;
 }
 
 /**

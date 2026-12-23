@@ -66,7 +66,7 @@ This root directory (`C:\Users\fremf\OneDrive\Desktop\Moodle-DL`) hosts the **st
   - On Windows PowerShell 5.1, prefer short scratch `.mjs`/`.py` scripts in `<artifactDir>/scratch/` over complex double-quoted `node -e "..."` / `python -c "..."` one-liners containing backticks or regexes.
 
 ## Versioning Policy
-- Current release: **`v1.0.24`** (see [CHANGELOG.md](CHANGELOG.md)).
+- Current release: **`v1.0.25`** (see [CHANGELOG.md](CHANGELOG.md)).
 - Bump **minor** (`v1.x.0`, e.g., `v1.1.0`) when adding support for a newly discovered Moodle version.
 - Bump **patch** (`v1.0.x`, e.g., `v1.0.1`) for new features, improvements, or bug fixes.
 

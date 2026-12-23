@@ -530,6 +530,8 @@ export async function syncCourses(
   const courseZips = new Map<number, ParsedMoodleCourseZip>();
   let courseZipsUsed = 0;
   let folderZipsUsed = 0;
+  let zipExtracted = 0;
+  let zipMissed = 0;
 
   for (const scan of scans) {
     syncedCourseIds.add(scan.course.id);
@@ -1318,6 +1320,7 @@ export async function syncCourses(
             to: relPath,
             bytes: zipBytes.byteLength,
           });
+          zipExtracted += 1;
           downloaded += 1;
           if (formatUpgraded) migrated += 1;
           else if (existing) updatedCount += 1;
@@ -1335,6 +1338,18 @@ export async function syncCourses(
             changeKind: formatUpgraded ? 'format-upgraded' : existing ? 'updated' : 'new',
           });
           continue;
+        }
+
+        if (courseZips.has(item.courseId)) {
+          zipMissed += 1;
+          if (zipMissed <= 10) {
+            client.logger.info('sync', 'item.course-zip-miss', {
+              courseId: item.courseId,
+              moduleId: item.moduleId,
+              moduleType: item.moduleType,
+              title: item.title,
+            });
+          }
         }
 
         const streamed = await streamDownloadWithRetry(
@@ -1880,6 +1895,8 @@ export async function syncCourses(
     bytesWritten,
     courseZipsUsed,
     folderZipsUsed,
+    zipExtracted,
+    zipMissed,
     requestsUsed,
     duplicateGroups: duplicateGroups.length,
     indexesWritten: indexes.length,
@@ -1910,6 +1927,8 @@ export async function syncCourses(
     duplicateGroups,
     courseZipsUsed,
     folderZipsUsed,
+    zipExtracted,
+    zipMissed,
     requestsUsed,
     errors,
     durationMs: Date.now() - startedAt,

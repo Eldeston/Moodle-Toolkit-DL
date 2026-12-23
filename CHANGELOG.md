@@ -7,6 +7,15 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.0.25] — 2026-12-23
+### Added & Fixed
+- **Full Moodle 32-char Course Bulk-ZIP Matching & `mod_url` Extraction (`src/moodle-zip.ts`, `src/scanner.ts`, `src/downloader.ts`):**
+  - `findModuleInMoodleZip()` now matches Moodle's 32-character truncated ZIP folder names (`SHORT_NAME_LENGTH`) via prefix + untruncated inner filename stem matching, eliminating fallback GETs on long resource titles.
+  - Extracts `mod_url` external links directly from `URL_<Title>_.<id>/index.html` inside the Course Bulk ZIP (0 `/mod/url/view.php` GETs).
+  - Saves lightweight `.audits/raw-html/course-<id>/zip-inventory.json` (entry paths & sizes only) and records `zipExtracted` + `zipMissed` counters in `SyncSummary` and `.audits/requests.json` (`runs[]`) so ZIP hit rates can be inspected 100% offline.
+- **Duplicate Site Profile Prevention (`src/profiles.ts`, `src/gui/index.html`):**
+  - `upsertProfile()` now deduplicates by normalized `baseUrl` when saving a profile without an explicit `id`, and the GUI resets `editingProfileId` after saving so editing a site never creates duplicate entries.
+
 ## [1.0.24] — 2026-12-23
 ### Added
 - **Smart Incremental Threshold for Course Bulk ZIP (`src/scanner.ts`, `src/downloader.ts`):**
