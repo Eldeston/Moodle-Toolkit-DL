@@ -671,7 +671,10 @@ async function main(): Promise<void> {
   }
 
   if (args.command === 'cleanup') {
-    const saved = (await loadSavedPreferences(effectiveSettingsDir)) ?? (await loadSavedPreferences(args.outDir));
+    const saved =
+      (await loadSavedPreferences(effectiveSettingsDir)) ??
+      (await loadSavedPreferences(args.outDir)) ??
+      (await loadSavedPreferences(path.dirname(args.outDir)));
     if (saved) {
       const f = args.explicitFlags;
       if (!f.has('--name-source')) args.naming.fileNameSource = saved.naming.fileNameSource;

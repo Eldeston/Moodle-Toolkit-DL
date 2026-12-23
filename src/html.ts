@@ -213,6 +213,17 @@ export function cleanMarkdownBodyText(markdown: string): string {
     line = line.replace(/^(\s*[-*+]) {2,}/, '$1 ');
     line = line.replace(/^(\s*\d+\.) {2,}/, '$1 ');
 
+    // Strip accidental 4+ leading spaces on standalone non-code prose (e.g. lecturer manually aligning
+    // text with spaces in Moodle's editor), which CommonMark/Obsidian otherwise turns into code blocks.
+    if (
+      /^ {4,}\S/.test(line) &&
+      !/^\s*(?:[-*+]|\d+\.|>)\s/.test(line) &&
+      !isCodeLikeLine(line) &&
+      !(normalized.length > 0 && /^\s*(?:[-*+]|\d+\.)\s+/.test(normalized[normalized.length - 1]!))
+    ) {
+      line = line.trimStart();
+    }
+
     if (/^[ \t]*$/.test(line)) {
       consecutiveBlanks += 1;
       if (consecutiveBlanks <= 1) normalized.push('');
