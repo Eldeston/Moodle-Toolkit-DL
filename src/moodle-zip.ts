@@ -343,3 +343,57 @@ export function findFileInMoodleZip(
 
   return null;
 }
+
+export interface ParsedMoodleFolderZip {
+  files: Array<{
+    relPath: string;
+    filename: string;
+    sizeBytes: number;
+    readBuffer: () => Buffer;
+  }>;
+}
+
+/**
+ * Parse a Moodle "Download folder" ZIP (`/mod/folder/download_folder.php?id=<cmid>`).
+ * Entries live at the ZIP root or inside subfolders mirroring the Moodle folder tree.
+ */
+export function parseMoodleFolderZip(archive: ParsedZipArchive): ParsedMoodleFolderZip {
+  const files: ParsedMoodleFolderZip['files'] = [];
+  for (const entry of archive.entries) {
+    if (entry.isDirectory) continue;
+    const filename = sanitizeSegment(path.posix.basename(entry.name), { isFile: true, fallback: 'file' });
+    files.push({
+      relPath: entry.name,
+      filename,
+      sizeBytes: entry.uncompressedSize,
+      readBuffer: () => archive.getBuffer(entry),
+    });
+  }
+  return { files };
+}
+
+/**
+ * Find a matching file inside a parsed Moodle folder ZIP by exact filename, relative path,
+ * or normalized alphanumeric stem+ext.
+ */
+export function findFileInFolderZip(
+  zip: ParsedMoodleFolderZip | undefined,
+  candidateFilenames: Array<string | undefined>,
+): { filename: string; sizeBytes: number; readBuffer: () => Buffer } | null {
+  if (!zip || zip.files.length === 0) return null;
+  const targets = candidateFilenames
+    .filter((f): f is string => Boolean(f && f.trim()))
+    .map((f) => path.posix.basename(f).toLowerCase());
+
+  for (const target of targets) {
+    const exact = zip.files.find((f) => f.filename.toLowerCase() === target || f.relPath.toLowerCase().endsWith(`/${target}`));
+    if (exact) return exact;
+  }
+  const normKey = (s: string) => s.toLowerCase().replace(/[^a-z0-9.]+/g, '');
+  for (const target of targets) {
+    const tk = normKey(target);
+    const fuzzy = zip.files.find((f) => normKey(f.filename) === tk);
+    if (fuzzy) return fuzzy;
+  }
+  return null;
+}

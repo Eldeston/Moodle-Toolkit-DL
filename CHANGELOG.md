@@ -7,6 +7,12 @@ All notable changes to **Moodle-Toolkit-DL** are documented here.
 - **Minor (`v1.X.0`, e.g., `v1.1.0`):** Support for a newly encountered or discovered Moodle version.
 - **Patch (`v1.0.X`, e.g., `v1.0.1`):** New features, improvements, and bug fixes.
 
+## [1.0.23] — 2026-12-23
+### Added
+- **Least-Request Folder Bulk-ZIP Support (`src/moodle-zip.ts`, `src/client.ts`, `src/downloader.ts`):**
+  - Automatically chooses the **least-request path** for every file in priority order: (1) local reuse / unchanged skip (0 requests) → (2) Course Bulk ZIP (`downloadcontent.php`, 1 request/course) → (3) Folder Bulk ZIP (`/mod/folder/download_folder.php?id=<cmid>`, 1 request/folder whenever `>= 2` files in a `mod_folder` need downloading; deduplicated across concurrent workers) → (4) individual file GET fallback (for single-file folders or disabled endpoints).
+  - Verified 3-way byte-for-byte parity (Normal vs Folder Bulk-ZIP vs Course Bulk-ZIP) in offline test #54 → **54/54**.
+
 ## [1.0.22] — 2026-12-23
 ### Added
 - **Moodle Built-in "Download Course Content" Bulk-ZIP Support (`src/moodle-zip.ts`, `src/client.ts`, `src/scanner.ts`, `src/downloader.ts`, GUI & CLI):**

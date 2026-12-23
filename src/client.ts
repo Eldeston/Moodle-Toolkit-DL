@@ -366,6 +366,31 @@ export class MoodleClient {
   }
 
   /**
+   * Download Moodle's built-in "Download folder" ZIP (`/mod/folder/download_folder.php?id=<cmid>`)
+   * in a single HTTP GET request. Returns `null` if disabled or non-ZIP.
+   */
+  async downloadFolderZip(moduleId: number | string, signal?: AbortSignal): Promise<Buffer | null> {
+    const numId = typeof moduleId === 'number' ? moduleId : Number(moduleId);
+    if (!Number.isInteger(numId) || numId <= 0) return null;
+    const isZipMagic = (b: Buffer): boolean =>
+      b.length >= 4 && b[0] === 0x50 && b[1] === 0x4b && (b[2] === 0x03 || b[2] === 0x05);
+    const url = `${this.baseUrl}/mod/folder/download_folder.php?id=${numId}`;
+    try {
+      const { response } = await this.request(url, { method: 'GET' }, { signal });
+      if (response.ok) {
+        const buf = Buffer.from(await response.arrayBuffer());
+        if (isZipMagic(buf)) {
+          this.logger.info('http', 'folder-zip.downloaded', { moduleId: numId, bytes: buf.length });
+          return buf;
+        }
+      }
+    } catch {
+      // Fall back seamlessly to individual file downloads.
+    }
+    return null;
+  }
+
+  /**
    * Probe a Moodle site without credentials to check reachability, version, and API availability.
    * Cached per client instance so it runs only once unless force=true.
    */

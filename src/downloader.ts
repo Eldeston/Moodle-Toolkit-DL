@@ -24,10 +24,13 @@ import {
   type CourseAuditSuppressedLabel,
 } from './manifest.js';
 import {
+  findFileInFolderZip,
   findFileInMoodleZip,
   parseMoodleCourseZip,
+  parseMoodleFolderZip,
   parseZipBuffer,
   type ParsedMoodleCourseZip,
+  type ParsedMoodleFolderZip,
 } from './moodle-zip.js';
 import {
   LEGACY_COURSE_SUMMARY_FILENAME,
@@ -667,6 +670,35 @@ export async function syncCourses(
 
   let completed = 0;
   let downloaded = 0;
+
+  // Least-request Folder Bulk-ZIP: pre-count pending files per mod_folder (when not already covered by a Course Bulk ZIP).
+  // Only fetch /mod/folder/download_folder.php?id=<cmid> when >= 2 files in that folder actually need downloading.
+  const folderPendingCounts = new Map<string, number>();
+  if (options.useCourseZip !== false) {
+    for (const { item } of workQueue) {
+      if (item.kind !== 'file' || item.moduleType !== 'folder' || !item.moduleId) continue;
+      if (courseZips.has(item.courseId)) continue;
+      if (!options.force && manifest.entries[item.key]) continue;
+      const fKey = `${item.courseId}:${item.moduleId}`;
+      folderPendingCounts.set(fKey, (folderPendingCounts.get(fKey) ?? 0) + 1);
+    }
+  }
+  const folderZipPromises = new Map<string, Promise<ParsedMoodleFolderZip | null>>();
+  const getFolderZip = (courseId: number, moduleId?: string): Promise<ParsedMoodleFolderZip | null> => {
+    if (options.useCourseZip === false || !moduleId || courseZips.has(courseId)) return Promise.resolve(null);
+    const fKey = `${courseId}:${moduleId}`;
+    if ((folderPendingCounts.get(fKey) ?? 0) < 2) return Promise.resolve(null);
+    if (typeof client.downloadFolderZip !== 'function') return Promise.resolve(null);
+    let pending = folderZipPromises.get(fKey);
+    if (!pending) {
+      pending = client
+        .downloadFolderZip(moduleId, options.signal)
+        .then((buf) => (buf ? parseMoodleFolderZip(parseZipBuffer(buf)) : null))
+        .catch(() => null);
+      folderZipPromises.set(fKey, pending);
+    }
+    return pending;
+  };
   let newCount = 0;
   let updatedCount = 0;
   let migrated = 0;
@@ -1190,12 +1222,20 @@ export async function syncCourses(
           }
         }
 
-        // Hybrid bulk-ZIP optimization: if this file is already inside Moodle's bulk course ZIP,
-        // extract it directly from memory with 0 extra HTTP GET requests!
-        const zipMatch = findFileInMoodleZip(courseZips.get(item.courseId), item.moduleId, [
+        // Hybrid bulk-ZIP optimization (least-request path):
+        //  1. Course Bulk ZIP (1 request/course) if available, OR
+        //  2. Folder Bulk ZIP (1 request/folder via download_folder.php) when >= 2 files in a mod_folder need downloading.
+        let zipMatch = findFileInMoodleZip(courseZips.get(item.courseId), item.moduleId, [
           path.posix.basename(item.relativePath),
           item.title,
         ]);
+        if (!zipMatch && item.moduleType === 'folder' && item.moduleId) {
+          const folderZip = await getFolderZip(item.courseId, item.moduleId);
+          zipMatch = findFileInFolderZip(folderZip ?? undefined, [
+            path.posix.basename(item.relativePath),
+            item.title,
+          ]);
+        }
         if (zipMatch) {
           const zipBytes = zipMatch.readBuffer();
           if (maxFileSizeBytes > 0 && zipBytes.byteLength > maxFileSizeBytes) {

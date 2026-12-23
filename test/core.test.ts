@@ -3633,3 +3633,180 @@ test('moodle bulk course ZIP: detects downloadcontent.php and extracts page/fold
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('least-request folder ZIP & 3-way parity: Folder ZIP, Course ZIP, and normal sync produce byte-identical archives', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'moodle-zip-parity-'));
+  const f951Stage = path.join(tmpDir, 'f951');
+  const f951ZipPath = path.join(tmpDir, 'f951.zip');
+  const courseStage = path.join(tmpDir, 'course-stage');
+  const courseZipPath = path.join(tmpDir, 'course-95.zip');
+
+  const files951: Record<string, string> = {
+    'Deck.pdf': '%PDF-1.4 deck-bytes',
+    'Lab.ipynb': '{"cells":[{"cell_type":"code","source":["print(1)"]}]}',
+    'Data.csv': 'a,b\n1,2\n',
+  };
+  const file952 = { name: 'Single.pdf', body: '%PDF-1.4 single-file' };
+
+  await fs.mkdir(f951Stage, { recursive: true });
+  await fs.mkdir(path.join(courseStage, 'Folder_Multi_Files_951', 'content'), { recursive: true });
+  await fs.mkdir(path.join(courseStage, 'Folder_Single_File_952', 'content'), { recursive: true });
+  for (const [fn, body] of Object.entries(files951)) {
+    await fs.writeFile(path.join(f951Stage, fn), body, 'utf8');
+    await fs.writeFile(path.join(courseStage, 'Folder_Multi_Files_951', 'content', fn), body, 'utf8');
+  }
+  await fs.writeFile(path.join(courseStage, 'Folder_Single_File_952', 'content', file952.name), file952.body, 'utf8');
+  await createCleanZipFile(f951Stage, f951ZipPath);
+  await createCleanZipFile(courseStage, courseZipPath);
+  const f951ZipBuf = await fs.readFile(f951ZipPath);
+  const courseZipBuf = await fs.readFile(courseZipPath);
+
+  let exposeCourseZip = false;
+  const stats = { courseZip: 0, folderZip: 0, pluginFile: 0 };
+
+  const mock = http.createServer((req, res) => {
+    const u = req.url || '';
+    if (u.includes('/course/view.php')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <html><body>
+          <script>M.cfg = {"sesskey":"paritykey"};</script>
+          ${exposeCourseZip ? '<a href="/course/downloadcontent.php?contextid=950">Download course content</a>' : ''}
+          <h1>Parity Course</h1>
+          <li class="section" data-sectionid="1" data-section="1">
+            <div class="course-section-header"><span class="sectionname">Week 1</span></div>
+            <ul class="section">
+              <li class="activity modtype_folder" data-id="951">
+                <a class="aalink" href="/mod/folder/view.php?id=951"><span class="instancename">Multi Files</span></a>
+              </li>
+              <li class="activity modtype_folder" data-id="952">
+                <a class="aalink" href="/mod/folder/view.php?id=952"><span class="instancename">Single File</span></a>
+              </li>
+            </ul>
+          </li>
+        </body></html>
+      `);
+      return;
+    }
+    if (u.includes('/mod/folder/view.php?id=951')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <html><body><div id="region-main"><div role="main"><div class="foldertree">
+          <a href="/pluginfile.php/951/mod_folder/content/0/Deck.pdf">Deck.pdf</a>
+          <a href="/pluginfile.php/951/mod_folder/content/0/Lab.ipynb">Lab.ipynb</a>
+          <a href="/pluginfile.php/951/mod_folder/content/0/Data.csv">Data.csv</a>
+        </div></div></div></body></html>
+      `);
+      return;
+    }
+    if (u.includes('/mod/folder/view.php?id=952')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(`
+        <html><body><div id="region-main"><div role="main"><div class="foldertree">
+          <a href="/pluginfile.php/952/mod_folder/content/0/Single.pdf">Single.pdf</a>
+        </div></div></div></body></html>
+      `);
+      return;
+    }
+    if (u.includes('/course/downloadcontent.php')) {
+      stats.courseZip += 1;
+      res.writeHead(200, { 'Content-Type': 'application/zip' });
+      res.end(courseZipBuf);
+      return;
+    }
+    if (u.includes('/mod/folder/download_folder.php?id=951')) {
+      stats.folderZip += 1;
+      res.writeHead(200, { 'Content-Type': 'application/zip' });
+      res.end(f951ZipBuf);
+      return;
+    }
+    if (u.includes('/pluginfile.php/')) {
+      stats.pluginFile += 1;
+      const fn = decodeURIComponent(u.split('?')[0]!.split('/').pop() || '');
+      const body = fn === file952.name ? file952.body : files951[fn];
+      if (body !== undefined) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' });
+        res.end(body);
+        return;
+      }
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const snapshotTree = async (root: string): Promise<Record<string, string>> => {
+    const out: Record<string, string> = {};
+    const walk = async (dir: string, rel: string) => {
+      for (const ent of await fs.readdir(dir, { withFileTypes: true })) {
+        if (ent.name.startsWith('.')) continue;
+        const abs = path.join(dir, ent.name);
+        const nextRel = rel ? `${rel}/${ent.name}` : ent.name;
+        if (ent.isDirectory()) await walk(abs, nextRel);
+        else out[nextRel] = await fs.readFile(abs, 'utf8');
+      }
+    };
+    await walk(root, '');
+    return out;
+  };
+
+  await new Promise<void>((resolve) => mock.listen(0, '127.0.0.1', resolve));
+  const addr = mock.address();
+  const baseUrl = `http://127.0.0.1:${typeof addr === 'object' && addr ? addr.port : 0}`;
+  try {
+    const course = { id: 95, fullname: 'Parity Course', viewUrl: `${baseUrl}/course/view.php?id=95` };
+
+    // Mode A: Normal individual GETs (useCourseZip: false)
+    const outNormal = path.join(tmpDir, 'out-normal');
+    const c1 = new MoodleClient({ baseUrl });
+    const s1 = await scanCourse(c1, course, { expandActivities: true, outDir: outNormal, useCourseZip: false });
+    await syncCourses(c1, [s1], { outDir: outNormal, useCourseZip: false });
+    assert.equal(stats.courseZip, 0);
+    assert.equal(stats.folderZip, 0);
+    assert.equal(stats.pluginFile, 4, 'Normal mode downloads 4 individual files');
+
+    // Mode B: Folder Bulk-ZIP (no course ZIP; 3-file folder uses 1 folder ZIP, 1-file folder uses 1 file GET)
+    stats.courseZip = 0;
+    stats.folderZip = 0;
+    stats.pluginFile = 0;
+    const outFolderZip = path.join(tmpDir, 'out-folder-zip');
+    const c2 = new MoodleClient({ baseUrl });
+    const s2 = await scanCourse(c2, course, { expandActivities: true, outDir: outFolderZip, useCourseZip: true });
+    await syncCourses(c2, [s2], { outDir: outFolderZip, useCourseZip: true });
+    assert.equal(stats.courseZip, 0);
+    assert.equal(stats.folderZip, 1, 'Multi-file folder uses 1 download_folder.php ZIP request');
+    assert.equal(stats.pluginFile, 1, 'Single-file folder skips ZIP overhead and uses 1 file GET');
+
+    // Mode C: Course Bulk-ZIP (1 course ZIP, 0 folder ZIPs, 0 pluginfile GETs)
+    stats.courseZip = 0;
+    stats.folderZip = 0;
+    stats.pluginFile = 0;
+    exposeCourseZip = true;
+    const outCourseZip = path.join(tmpDir, 'out-course-zip');
+    const c3 = new MoodleClient({ baseUrl });
+    const s3 = await scanCourse(c3, course, { expandActivities: true, outDir: outCourseZip, useCourseZip: true });
+    await syncCourses(c3, [s3], { outDir: outCourseZip, useCourseZip: true });
+    assert.equal(stats.courseZip, 1, 'Course Bulk-ZIP fetches 1 ZIP for the whole course');
+    assert.equal(stats.folderZip, 0, 'Course Bulk-ZIP skips folder ZIPs');
+    assert.equal(stats.pluginFile, 0, 'Course Bulk-ZIP makes 0 individual file GETs');
+
+    // Strict 3-way parity check: every non-index content file across all 3 modes has identical path & bytes!
+    const [treeA, treeB, treeC] = await Promise.all([
+      snapshotTree(outNormal),
+      snapshotTree(outFolderZip),
+      snapshotTree(outCourseZip),
+    ]);
+    const contentKeys = (t: Record<string, string>) =>
+      Object.keys(t)
+        .filter((k) => !k.endsWith(' Index.md'))
+        .sort();
+    assert.deepEqual(contentKeys(treeB), contentKeys(treeA), 'Folder-ZIP file paths match Normal mode');
+    assert.deepEqual(contentKeys(treeC), contentKeys(treeA), 'Course-ZIP file paths match Normal mode');
+    for (const k of contentKeys(treeA)) {
+      assert.equal(treeB[k], treeA[k], `Folder-ZIP bytes match Normal mode for ${k}`);
+      assert.equal(treeC[k], treeA[k], `Course-ZIP bytes match Normal mode for ${k}`);
+    }
+  } finally {
+    await new Promise<void>((resolve) => mock.close(() => resolve()));
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
