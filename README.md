@@ -10,6 +10,12 @@
 
 **The Swartz System** is a standalone Node.js / TypeScript CLI and local web dashboard (`127.0.0.1`) that turns messy Moodle 4.x / 4.5+ course pages into clean, structured, **Obsidian-ready** study vaults — even on university Moodle servers where **Mobile Web Services are disabled** (`enablewebservices=0`, `enablemobilewebservice=0`).
 
+> [!IMPORTANT]
+> **Live-Site Safety & Responsible Use:** Every live CLI command (`probe`, `courses`, `dry-run`, `sync`) prompts for explicit confirmation before contacting a real Moodle server, and the local GUI sends zero requests until you confirm the entry modal.
+> - Use **only** on courses you are legitimately enrolled in and follow your institution's acceptable-use policy.
+> - Keep concurrency modest (`3–5`), enable **Skip known** and **Bulk ZIP** (or click **Reset to Safe Defaults**), and use `cleanup` for offline formatting changes so you never re-fetch unchanged coursework.
+> - Never commit or share `.env*`, `Cookies*.txt`, `.moodle-archiver-profiles.json`, `courses/`, `.audits/`, or `logs/`.
+
 ---
 
 ## Core Design Principles
@@ -117,16 +123,6 @@ pnpm run dev -- zip --out .\courses\my-site --exclude-personal --zip-name "Term-
 ├── docs/ARCHITECTURE.md         # Technical architecture & security reference
 └── modules/                     # Optional upstream Git submodules (reference only, zero runtime dep)
 ```
-
----
-
-## Live-Site Safety & Responsible Use
-
-> [!IMPORTANT]
-> Every live CLI command (`probe`, `courses`, `dry-run`, `sync`) prompts for explicit confirmation before contacting a real Moodle server, and the local GUI sends zero requests until you confirm the entry modal.
-> - Use **only** on courses you are legitimately enrolled in and follow your institution's acceptable-use policy.
-> - Keep concurrency modest (`3–5`), enable **Skip known** and **Bulk ZIP**, and use `cleanup` for offline formatting changes so you never re-fetch unchanged coursework.
-> - Never commit or share `.env*`, `Cookies*.txt`, `.moodle-archiver-profiles.json`, `courses/`, `.audits/`, or `logs/`.
 
 ---
 
