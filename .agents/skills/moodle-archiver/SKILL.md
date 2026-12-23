@@ -8,7 +8,7 @@ description: >-
   local web dashboard GUI.
 ---
 
-# Moodle Archiver (Node.js / TypeScript)
+# The Swartz System (Moodle Archiver — Node.js / TypeScript, v1.1.0)
 
 Use this skill for the root tool in `C:\Users\fremf\OneDrive\Desktop\Moodle-DL`.
 It works **even when `enablewebservices=0` and `enablemobilewebservice=0`** by using Moodle's normal session cookies + internal AJAX endpoint (`core_courseformat_get_state`) with Cheerio DOM fallback.
@@ -43,8 +43,9 @@ pnpm run dev -- cleanup --out .\courses
 ```
 
 ## Offline HTML→Markdown Debugging & Vault Audit Workflow
-After one full sync (with **Skip known static modules** off for that pass), every fetched Moodle page is saved verbatim (with `sesskey` redacted) in `<outDir>/.audits/raw-html/course-<id>/`.
-- To test HTML→Markdown parser fixes or reformat filenames/schemas with **0 Moodle requests**, run `pnpm run dev -- cleanup --out .\courses` (replays `.audits/raw-html/` via `scanCourseFromRawHtml()`).
+After one full sync (with **Skip known static modules** off for that pass), every fetched Moodle page is saved verbatim (with `sesskey` redacted) in `<outDir>/.audits/raw-html/course-<id>/` (alongside lightweight `zip-inventory.json` when Course Bulk ZIP is used).
+- To test HTML→Markdown parser fixes or reformat filenames/schemas with **0 Moodle requests**, run `pnpm run dev -- cleanup --out .\courses\<site>` (replays `.audits/raw-html/` via `scanCourseFromRawHtml()` and falls back to shared parent `settings.json`).
+- Inspect `<outDir>/.audits/requests.json` (`runs[]`) for per-sync `get`/`post`/`total`, `courseZipsUsed`, `folderZipsUsed`, `zipExtracted`, and `zipMissed` telemetry without needing extra live syncs.
 - To audit all synced `.md` files for broken links or formatting artifacts without cluttering context, run a short scratch `.mjs` script in `<artifactDir>/scratch/`.
 
 ## Options Reference
@@ -57,6 +58,7 @@ After one full sync (with **Skip known static modules** off for that pass), ever
 - `--env-file <file>` — Load defaults/credentials from a specific `.env` file (default: `./.env`).
 - `--fast` — Skip per-activity expansion during `dry-run` for a faster preview (2 requests/course).
 - `--skip-known` — Skip re-expanding static modules (`folder`, `page`, `url`, `book`, `lesson`, `workshop`) already archived on disk (honors `duplicateOf` canonical files when `--dedupe` is enabled; still checks `assign`, `forum`, `quiz`, and newly added items).
+- `--course-zip` / `--no-course-zip` — Least-request Bulk-ZIP sync (default: ON for `sync`): uses Moodle's Course Bulk ZIP (`downloadcontent.php`, on first sync / `--force` / `>= 3` new static modules) and Folder Bulk ZIP (`download_folder.php`, when `>= 2` files in a folder need downloading). In the GUI, **Reset to Safe Defaults** sets zero-loss Full naming + `Skip known` ON + `Bulk ZIP` ON + `concurrency: 3`.
 - `--link-format url|html` — Export Moodle URL resources as Windows `.url` shortcuts (default) or `.html` redirects.
 - `--html-snapshots` — Also save standalone `.html` snapshots alongside `.md` pages, books, and forums.
 - `--name-source site|original` — Use Moodle display title (default) or server `Content-Disposition` filename as-is.
